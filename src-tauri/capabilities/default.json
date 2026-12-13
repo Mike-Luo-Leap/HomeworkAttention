@@ -2,7 +2,12 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Capability for the main window",
-  "windows": ["main", "settings", "editor-*"],
+  "windows": [
+    "main",
+    "settings",
+    "export",
+    "editor-*"
+  ],
   "permissions": [
     "core:default",
     "core:event:allow-emit",
@@ -16,6 +21,7 @@
     "core:window:allow-start-dragging",
     "core:window:allow-show",
     "core:window:allow-unminimize",
-    "opener:default"
+    "opener:default",
+    "dialog:default"
   ]
 }

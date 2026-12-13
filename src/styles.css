@@ -285,20 +285,40 @@ svg {
   white-space: normal;
 }
 
+.subject-preview-body {
+  min-width: 0;
+  flex: 1;
+}
+
 .subject-preview-line::before {
   width: 14px;
   flex: 0 0 14px;
   color: #000;
-  content: "·";
+  content: "\00b7";
   font-size: calc(20px * var(--content-scale, 1));
   line-height: 1;
   text-align: center;
 }
 
 .subject-preview-content {
+  display: block;
   min-width: 0;
-  flex: 1;
   white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.subject-preview-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(5px * var(--content-scale, 1)) calc(6px * var(--content-scale, 1));
+  margin-top: calc(5px * var(--content-scale, 1));
+}
+
+.subject-preview-tags .homework-tag-badge {
+  flex: 0 1 auto;
+  max-width: 100%;
+  margin-left: 0;
+  text-align: center;
   overflow-wrap: anywhere;
 }
 
@@ -673,6 +693,244 @@ svg {
   box-shadow: 0 18px 52px rgb(16 31 46 / 30%);
 }
 
+.export-shell {
+  min-height: 560px;
+}
+
+.export-banner {
+  flex-shrink: 0;
+}
+
+.export-columns {
+  display: grid;
+  min-height: 0;
+  flex: 1;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  overflow: auto;
+  background: #dce3e9;
+}
+
+.export-column {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  overflow: auto;
+  padding: 26px 28px 22px;
+  background: #fff;
+}
+
+.export-column-heading {
+  display: flex;
+  min-height: 35px;
+  align-items: center;
+  gap: 11px;
+  margin-bottom: 20px;
+}
+
+.export-column-icon {
+  display: grid;
+  width: 35px;
+  height: 35px;
+  flex: 0 0 35px;
+  place-items: center;
+  color: #0878d1;
+  background: #e7f2fc;
+  border-radius: 8px;
+}
+
+.export-column-heading h2 {
+  margin: 0;
+  color: #263746;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.export-action-button {
+  display: flex;
+  width: 100%;
+  min-height: 76px;
+  align-items: center;
+  gap: 15px;
+  padding: 13px 16px;
+  color: #fff;
+  text-align: left;
+  background: #0878d1;
+  border: 1px solid #0878d1;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.export-action-button:hover:not(:disabled) {
+  background: #006cc3;
+  border-color: #006cc3;
+}
+
+.export-action-button:disabled {
+  opacity: 0.68;
+  cursor: wait;
+}
+
+.export-action-icon {
+  display: grid;
+  width: 39px;
+  height: 39px;
+  flex: 0 0 39px;
+  place-items: center;
+  color: currentColor;
+  background: rgb(255 255 255 / 15%);
+  border-radius: 50%;
+}
+
+.export-action-icon svg {
+  width: 21px;
+  height: 21px;
+}
+
+.export-action-copy {
+  display: grid;
+  min-width: 0;
+  gap: 5px;
+}
+
+.export-action-copy strong {
+  font-size: 15px;
+  line-height: 1.35;
+}
+
+.export-action-copy small {
+  color: rgb(255 255 255 / 84%);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.secondary-export-button {
+  color: #263746;
+  background: #fff;
+  border-color: #cbd6df;
+}
+
+.secondary-export-button:hover:not(:disabled) {
+  background: #f3f8fc;
+  border-color: #9ebbd2;
+}
+
+.secondary-export-button .export-action-icon {
+  color: #0878d1;
+  background: #e7f2fc;
+}
+
+.secondary-export-button .export-action-copy small {
+  color: #687786;
+}
+
+.export-path-info {
+  margin: 15px 0 0;
+  padding: 12px 14px;
+  color: #52606d;
+  background: #f3f6f8;
+  border: 1px solid #e3e9ee;
+  border-radius: 6px;
+  font-size: 13px;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+.export-path-info strong {
+  display: block;
+  margin-top: 3px;
+  color: #263746;
+  font-weight: 500;
+}
+
+.export-column-spacer {
+  min-height: 20px;
+  flex: 1;
+}
+
+.export-status,
+.share-status {
+  min-height: 20px;
+  margin: 12px 0 0;
+  color: #0878d1;
+  font-size: 13px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.export-status:empty,
+.share-status:empty {
+  display: none;
+}
+
+.export-status.is-error,
+.share-status.is-error {
+  color: #b63838;
+}
+
+.share-intro {
+  margin: 17px 0 18px;
+  color: #4c5c6a;
+  font-size: 14px;
+  line-height: 1.65;
+}
+
+.share-steps {
+  display: grid;
+  gap: 15px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: share-step;
+}
+
+.share-steps li {
+  display: grid;
+  align-items: start;
+  grid-template-columns: 36px minmax(0, 1fr);
+  gap: 0 12px;
+}
+
+.share-steps li::before {
+  display: grid;
+  width: 36px;
+  height: 36px;
+  align-items: center;
+  justify-items: center;
+  color: #075da7;
+  background: #e7f2fc;
+  border: 1px solid #c7e0f6;
+  border-radius: 50%;
+  content: counter(share-step);
+  counter-increment: share-step;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.share-steps strong {
+  display: block;
+  margin: 1px 0 3px;
+  color: #263746;
+  font-size: 14px;
+}
+
+.share-step-copy {
+  min-width: 0;
+}
+
+.share-steps span {
+  display: block;
+  color: #687786;
+  font-size: 13px;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.share-status {
+  margin-top: 16px;
+}
+
 .popup-editor-shell .editor-dialog {
   width: 100%;
   height: 100%;
@@ -742,7 +1000,7 @@ svg {
   display: grid;
   min-height: 0;
   flex: 1;
-  grid-template-columns: minmax(0, 1fr) 186px;
+  grid-template-columns: minmax(0, 1fr) 210px;
   overflow: hidden;
 }
 
@@ -915,15 +1173,26 @@ svg {
   flex: 1;
 }
 
-.rich-editor li {
+.rich-editor > .homework-entry {
   position: relative;
   min-height: 38px;
   padding-left: 19px;
+}
+
+.homework-entry-content {
+  min-height: 38px;
+  padding-bottom: 1px;
+  border-bottom: 2px solid transparent;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
-.rich-editor li::before {
+.homework-entry-content:focus {
+  border-bottom-color: #1683e6;
+  outline: none;
+}
+
+.rich-editor > .homework-entry::before {
   position: absolute;
   top: 0;
   left: 1px;
@@ -931,6 +1200,17 @@ svg {
   content: "·";
   font-size: 22px;
   line-height: 1.5;
+}
+
+.homework-entry-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px 6px;
+  padding-top: 5px;
+}
+
+.homework-entry-tags:empty {
+  display: none;
 }
 
 .homework-tag,
@@ -965,18 +1245,19 @@ svg {
 }
 
 .homework-tag-badge {
-  margin-left: 6px;
-  min-height: 20px;
-  padding: 1px 7px;
-  color: var(--tag-text-color);
-  background: var(--tag-color);
-  border-color: var(--tag-color);
-  font-size: 10px;
-  line-height: 1.2;
+  margin-left: 0;
+  min-height: calc(26px * var(--content-scale, 1));
+  padding: calc(3px * var(--content-scale, 1)) calc(12px * var(--content-scale, 1));
+  color: var(--tag-color);
+  background: color-mix(in srgb, var(--tag-color) 13%, white);
+  border-color: color-mix(in srgb, var(--tag-color) 48%, white);
+  border-radius: 999px;
+  font-size: calc(12px * var(--content-scale, 1));
+  line-height: 1.3;
   vertical-align: middle;
 }
 
-.homework-entry:empty::after {
+.homework-entry-content:empty::after {
   content: "\00a0";
 }
 
@@ -1400,6 +1681,10 @@ svg {
   font-size: 11px;
 }
 
+.export-path-card .settings-inline-input {
+  width: min(340px, 48%);
+}
+
 .range-card input[type="range"] {
   width: min(170px, 24%);
   accent-color: #0878d1;
@@ -1410,10 +1695,6 @@ svg {
   color: #465562;
   text-align: right;
   font-size: 12px;
-}
-
-.export-path-card {
-  min-height: 77px;
 }
 
 .secondary-heading {
@@ -1563,17 +1844,16 @@ svg {
 .tag-preview {
   display: inline-flex;
   min-width: 76px;
-  min-height: 25px;
+  min-height: 26px;
   align-items: center;
   justify-content: center;
-  padding: 2px 10px;
-  color: var(--tag-text-color);
-  background: var(--tag-color);
-  border-color: var(--tag-color);
-  border-style: solid;
-  border-width: 1px;
+  padding: 3px 12px;
+  color: var(--tag-color);
+  background: color-mix(in srgb, var(--tag-color) 13%, white);
+  border: 1px solid color-mix(in srgb, var(--tag-color) 48%, white);
   border-radius: 14px;
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .tag-setting-name {
@@ -1913,8 +2193,31 @@ svg {
     padding: 0 20px;
   }
 
+  .export-column {
+    padding: 20px 17px;
+  }
+
   .editor-layout {
     grid-template-columns: minmax(0, 1fr) 160px;
+  }
+
+  @media (max-width: 700px) {
+    .export-shell {
+      min-height: 0;
+    }
+
+    .export-columns {
+      align-content: start;
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .export-column {
+      overflow: visible;
+    }
+
+    .export-column-spacer {
+      display: none;
+    }
   }
 
   .editor-main {

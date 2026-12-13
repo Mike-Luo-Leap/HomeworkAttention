@@ -1,0 +1,22 @@
+<svg width="512" height="512" viewBox="0 0 512 512" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <!-- 内容区背景 (浅蓝) -->
+  <rect x="32" y="32" width="448" height="448" rx="48" fill="#E7F1F8"/>
+  
+  <!-- 标题栏 (深蓝) -->
+  <path d="M32 80C32 53.4903 53.4903 32 80 32H432C458.51 32 480 53.4903 480 80V128H32V80Z" fill="#0878D1"/>
+  
+  <!-- 图标内容：灰色项目符号与横线 -->
+  <g fill="#8C9299">
+    <!-- 第一行 -->
+    <circle cx="104" cy="208" r="16"/>
+    <rect x="152" y="196" width="256" height="24" rx="12"/>
+    
+    <!-- 第二行 -->
+    <circle cx="104" cy="288" r="16"/>
+    <rect x="152" y="276" width="256" height="24" rx="12"/>
+    
+    <!-- 第三行 -->
+    <circle cx="104" cy="368" r="16"/>
+    <rect x="152" y="356" width="192" height="24" rx="12"/>
+  </g>
+</svg>

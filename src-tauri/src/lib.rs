@@ -1,8 +1,4 @@
-use std::{
-    fs,
-    path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::{fs, io::Write, path::PathBuf};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::TrayIconBuilder,
@@ -117,7 +113,7 @@ fn save_window_position(
         "width": width,
         "height": height
     }))
-        .map_err(|error| format!("Unable to serialize the window position: {error}"))?;
+    .map_err(|error| format!("Unable to serialize the window position: {error}"))?;
     fs::write(path, content).map_err(|error| format!("Unable to save the window position: {error}"))
 }
 
@@ -181,6 +177,97 @@ fn write_data_file(app: AppHandle, name: String, content: String) -> Result<(), 
     fs::write(path, content).map_err(|error| format!("Unable to write {name}: {error}"))
 }
 
+fn quick_export_directory(app: &AppHandle, configured_path: &str) -> Result<PathBuf, String> {
+    let path = if configured_path.trim().is_empty() {
+        app.path()
+            .picture_dir()
+            .map_err(|error| format!("Unable to locate the system Pictures directory: {error}"))?
+    } else {
+        PathBuf::from(configured_path.trim())
+    };
+    if !path.is_absolute() {
+        return Err("快捷导出路径必须是绝对路径".to_string());
+    }
+    Ok(path)
+}
+
+#[tauri::command]
+fn get_quick_export_path(app: AppHandle, configured_path: String) -> Result<String, String> {
+    Ok(quick_export_directory(&app, &configured_path)?
+        .to_string_lossy()
+        .into_owned())
+}
+
+#[tauri::command]
+fn save_export_image(
+    app: AppHandle,
+    image: Vec<u8>,
+    configured_path: String,
+    file_name: String,
+    target_path: Option<String>,
+) -> Result<String, String> {
+    if !image.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("导出内容不是有效的 PNG 图片".to_string());
+    }
+    let file_name_path = PathBuf::from(&file_name);
+    if file_name_path.file_name().and_then(|name| name.to_str()) != Some(file_name.as_str())
+        || file_name_path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_none_or(|extension| !extension.eq_ignore_ascii_case("png"))
+    {
+        return Err("导出文件名必须是 PNG 文件名".to_string());
+    }
+
+    if let Some(target_path) = target_path {
+        let mut path = PathBuf::from(target_path);
+        if !path.is_absolute() {
+            return Err("保存位置必须是绝对路径".to_string());
+        }
+        if path.extension().is_none() {
+            path.set_extension("png");
+        }
+        if !path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+        {
+            return Err("保存的图片必须使用 PNG 格式".to_string());
+        }
+        fs::write(&path, image)
+            .map_err(|error| format!("Unable to save the PNG image: {error}"))?;
+        return Ok(path.to_string_lossy().into_owned());
+    }
+
+    let directory = quick_export_directory(&app, &configured_path)?;
+    fs::create_dir_all(&directory)
+        .map_err(|error| format!("Unable to create the quick export directory: {error}"))?;
+    for suffix in 0..1000 {
+        let filename = if suffix == 0 {
+            file_name.clone()
+        } else {
+            format!("{}-{suffix}.png", file_name.trim_end_matches(".png"))
+        };
+        let path = directory.join(filename);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut file) => {
+                if let Err(error) = file.write_all(&image) {
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("Unable to save the PNG image: {error}"));
+                }
+                return Ok(path.to_string_lossy().into_owned());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("Unable to create the PNG image: {error}")),
+        }
+    }
+    Err("Unable to create a unique PNG filename".to_string())
+}
+
 #[tauri::command]
 fn exit_application(app: AppHandle) {
     app.exit(0);
@@ -193,13 +280,24 @@ async fn open_popup_window(
     subject_id: Option<String>,
     expired_only: Option<bool>,
 ) -> Result<(), String> {
-    let (label, title, url, width, height) = match view.as_str() {
+    let (label, title, url, width, height, min_width, min_height) = match view.as_str() {
         "settings" => (
             "settings".to_string(),
             "应用设置",
             "index.html?view=settings".to_string(),
             1000.0,
             720.0,
+            520.0,
+            420.0,
+        ),
+        "export" => (
+            "export".to_string(),
+            "导出作业图片",
+            "index.html?view=export".to_string(),
+            1000.0,
+            720.0,
+            820.0,
+            560.0,
         ),
         "editor" => {
             let subject_id = subject_id.ok_or_else(|| "Missing homework subject id".to_string())?;
@@ -221,6 +319,8 @@ async fn open_popup_window(
                 format!("index.html?view=editor&subjectId={subject_id}&expiredOnly={expired_only}"),
                 900.0,
                 620.0,
+                520.0,
+                420.0,
             )
         }
         _ => return Err("Unsupported popup window".to_string()),
@@ -239,7 +339,7 @@ async fn open_popup_window(
     WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(width, height)
-        .min_inner_size(520.0, 420.0)
+        .min_inner_size(min_width, min_height)
         .resizable(true)
         .decorations(true)
         .skip_taskbar(true)
@@ -248,42 +348,11 @@ async fn open_popup_window(
     Ok(())
 }
 
-#[tauri::command]
-fn save_export_image(
-    app: AppHandle,
-    directory: Option<String>,
-    bytes: Vec<u8>,
-) -> Result<String, String> {
-    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Err("The exported image is not a valid PNG file".to_string());
-    }
-
-    let folder = match directory
-        .as_deref()
-        .map(str::trim)
-        .filter(|path| !path.is_empty())
-    {
-        Some(path) => PathBuf::from(path),
-        None => app
-            .path()
-            .picture_dir()
-            .map_err(|error| format!("Unable to locate the Pictures directory: {error}"))?,
-    };
-    fs::create_dir_all(&folder)
-        .map_err(|error| format!("Unable to create the export directory: {error}"))?;
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|error| format!("Unable to determine the current time: {error}"))?
-        .as_millis();
-    let path = folder.join(format!("作业板-{timestamp}.png"));
-    fs::write(&path, bytes)
-        .map_err(|error| format!("Unable to save the exported image: {error}"))?;
-    Ok(path.to_string_lossy().into_owned())
-}
-
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let open = MenuItem::with_id(app, "open", "显示作业板", true, None::<&str>)?;
@@ -322,9 +391,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             read_data_file,
             write_data_file,
+            get_quick_export_path,
+            save_export_image,
             exit_application,
             open_popup_window,
-            save_export_image,
             restore_window_position,
             save_window_position
         ])

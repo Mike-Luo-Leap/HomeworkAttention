@@ -1,6 +1,9 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart";
+import { save } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
 
 type Subject = { Id: string; Name: string; QuickFields: string[] };
 type HomeworkTag = { Id: string; Name: string; Color: string };
@@ -30,6 +33,7 @@ type DataFile = "Settings.json" | "Homework.json";
 
 const SETTINGS_KEY = "homework-attention-settings";
 const HOMEWORK_KEY = "homework-attention-homework";
+const WECHAT_FILE_TRANSFER_URL = "https://filehelper.weixin.qq.com/";
 const DEFAULT_TAG_COLOR = "#2196F3";
 const DEFAULT_TAGS: HomeworkTag[] = [
   { Id: "built-in-not-submit", Name: "不交", Color: DEFAULT_TAG_COLOR },
@@ -72,11 +76,19 @@ let homework: Record<string, HomeworkItem> = {};
 let locked = true;
 let menuOpen = false;
 let settingsPage: "Basic" | "Subjects" | "Tags" = "Basic";
+let autostartEnabled = false;
 let editingSubjectId: string | null = null;
 let editingRecords: HomeworkItem[] = [];
 let editingExpiredOnly = false;
 let viewingExpired = false;
 let subjectPickerOpen = false;
+let sharingImage = false;
+let shareStatusMessage = "";
+let shareStatusIsError = false;
+let exportingImage = false;
+let exportStatusMessage = "";
+let exportStatusIsError = false;
+let resolvedQuickExportPath = "";
 let undoSnapshot: Record<string, HomeworkItem> | null = null;
 let toastTimeout = 0;
 const root = document.querySelector<HTMLElement>("#app");
@@ -205,7 +217,7 @@ async function notifyDataChanged(event: "settings-changed" | "homework-changed")
   if (isTauri()) await emit(event);
 }
 
-async function openPopup(view: "editor" | "settings", subjectId?: string, expiredOnly = false): Promise<void> {
+async function openPopup(view: "editor" | "settings" | "export", subjectId?: string, expiredOnly = false): Promise<void> {
   if (isTauri()) {
     await invoke("open_popup_window", {
       view,
@@ -236,6 +248,7 @@ function icon(name: string): string {
     unlock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 7-2"/>',
     image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.5"/><path d="m21 15-5-5L5 20"/>',
     quick: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>',
+    folder: '<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M3 10h18"/>',
     undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-2"/>',
     settings: '<circle cx="12" cy="12" r="3"/><path d="m19.4 15 1.1 1.9-2 2-1.9-1.1a7 7 0 0 1-2 .8L14 21h-4l-.6-2.4a7 7 0 0 1-2-.8L5.5 19l-2-2L4.6 15a7 7 0 0 1-.8-2L1.5 12v-1l2.3-.6a7 7 0 0 1 .8-2L3.5 6.5l2-2L7.4 5.6a7 7 0 0 1 2-.8L10 2.5h4l.6 2.3a7 7 0 0 1 2 .8l1.9-1.1 2 2L19.4 8.4a7 7 0 0 1 .8 2l2.3.6v1l-2.3.6a7 7 0 0 1-.8 2Z"/>',
     trash: '<path d="M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m4 4v6m6-6v6"/>',
@@ -268,7 +281,7 @@ function renderBoard(): void {
         return `
           <button class="subject-card" data-subject-card="${subject.Id}" ${locked ? "" : "tabindex=-1"}>
             <span class="subject-card-heading"><strong>${htmlEscape(subject.Name)}</strong><span class="subject-card-count">${items.length} 条作业</span></span>
-            <span class="subject-card-preview">${items.map((item) => `<span class="subject-preview-line"><span class="subject-preview-content">${sanitizeRichHtml(item.ContentHtml)}</span>${renderSelectedTagBadges(item.Tags ?? [])}</span>`).join("")}</span>
+            <span class="subject-card-preview">${items.map((item) => `<span class="subject-preview-line"><span class="subject-preview-body"><span class="subject-preview-content">${sanitizeRichHtml(item.ContentHtml)}</span>${renderSelectedTagBadges(item.Tags ?? [])}</span></span>`).join("")}</span>
             <span class="subject-card-due">过期时间 · ${htmlEscape(items[0].DueAt)}</span>
             <span class="subject-card-open">${icon("chevron")}</span>
           </button>`;
@@ -286,8 +299,7 @@ function renderBoard(): void {
             <span class="lock-track"><span class="lock-thumb">${icon(locked ? "lock" : "unlock")}</span></span>
           </button>
           <span class="toolbar-divider"></span>
-          <button class="icon-button" data-action="export" aria-label="导出图片" title="导出图片">${icon("image")}</button>
-          <button class="icon-button" data-action="quick-export" aria-label="快捷导出图片" title="快捷导出图片">${icon("quick")}</button>
+          <button class="icon-button" data-action="export" aria-label="发送作业图片" title="发送作业图片">${icon("image")}</button>
           <button class="icon-button minimize-button" data-action="minimize" aria-label="隐藏到系统托盘" title="隐藏到系统托盘"><span></span></button>
         </div>
         ${menuOpen ? renderMenu() : ""}
@@ -330,6 +342,51 @@ function renderMenu(): string {
       <button class="menu-item" data-action="settings" ${!locked ? "disabled" : ""}>${icon("settings")}<span>设置</span></button>
       <button class="menu-item" data-action="close">${icon("close")}<span>关闭并保存应用</span></button>
     </div>`;
+}
+
+function renderExportWindow(): void {
+  if (!root) return;
+  const nativePopup = isTauri() && viewMode === "export";
+  const quickPath = resolvedQuickExportPath
+    || settings.Pages.Basic.quickExportPath
+    || (isTauri() ? "正在读取系统图片目录…" : "浏览器默认下载目录");
+  root.innerHTML = `
+    <main class="settings-shell export-shell">
+      ${nativePopup ? "" : `<header class="settings-titlebar"><span class="settings-app-icon">${icon("image")}</span><span>导出作业图片</span><span class="settings-window-caption">作业板</span><button class="icon-button settings-close" data-action="close-export" aria-label="关闭导出窗口">${icon("close")}</button></header>`}
+      <header class="settings-banner export-banner"><h1>导出作业图片</h1><span>保存到本机，或发送到微信</span></header>
+      <div class="export-columns">
+        <section class="export-column export-local-panel" aria-labelledby="local-export-title">
+          <div class="export-column-heading"><span class="export-column-icon">${icon("image")}</span><h2 id="local-export-title">保存到本机</h2></div>
+          <button class="export-action-button" data-action="quick-export" ${exportingImage ? "disabled" : ""}>
+            <span class="export-action-icon">${icon("quick")}</span>
+            <span class="export-action-copy"><strong>${exportingImage ? "正在导出…" : "快捷导出"}</strong><small>直接保存到下方显示的文件夹</small></span>
+          </button>
+          <p class="export-path-info">当前快捷导出路径：<strong>${htmlEscape(quickPath)}</strong></p>
+          <div class="export-column-spacer"></div>
+          <button class="export-action-button secondary-export-button" data-action="custom-export" ${exportingImage ? "disabled" : ""}>
+            <span class="export-action-icon">${icon("folder")}</span>
+            <span class="export-action-copy"><strong>手动选择保存位置</strong><small>打开系统保存窗口，选择文件名和位置</small></span>
+          </button>
+          <p class="export-status ${exportStatusIsError ? "is-error" : ""}" role="status" aria-live="polite">${htmlEscape(exportStatusMessage)}</p>
+        </section>
+        <section class="export-column export-share-panel" aria-labelledby="share-export-title">
+          <div class="export-column-heading"><span class="export-column-icon">${icon("quick")}</span><h2 id="share-export-title">发送到微信</h2></div>
+          <button class="export-action-button share-action-button" data-action="share-image" ${sharingImage ? "disabled" : ""}>
+            <span class="export-action-icon">${icon("image")}</span>
+            <span class="export-action-copy"><strong>${sharingImage ? "正在准备图片…" : "复制并打开微信文件传输助手"}</strong><small>图片会复制到剪贴板，并打开微信网页</small></span>
+          </button>
+          <p class="share-intro">打开微信文件传输助手后，用手机微信扫码登录，再把图片粘贴发送给自己。</p>
+          <ol class="share-steps">
+            <li><div class="share-step-copy"><strong>扫码登录</strong><span>使用手机微信扫描电脑屏幕上的二维码，并在手机上确认登录。</span></div></li>
+            <li><div class="share-step-copy"><strong>打开文件传输助手</strong><span>在网页会话列表中点按“文件传输助手”。</span></div></li>
+            <li><div class="share-step-copy"><strong>粘贴并发送</strong><span>点按消息输入区并选择“粘贴”，然后点发送。触摸屏可长按输入区调出粘贴菜单。</span></div></li>
+          </ol>
+          <p class="share-status ${shareStatusIsError ? "is-error" : ""}" role="status" aria-live="polite">${htmlEscape(shareStatusMessage)}</p>
+        </section>
+      </div>
+      <div id="toast" class="toast settings-toast" role="status" aria-live="polite"></div>
+    </main>`;
+  attachBoardEvents();
 }
 
 function renderSubjectPicker(): string {
@@ -424,7 +481,7 @@ function renderEditor(standalone = false): string {
 
 function renderHomeworkLine(contentHtml: string, selectedTagIds: string[]): string {
   const content = sanitizeRichHtml(contentHtml) || "<br>";
-  return `<li class="homework-entry" contenteditable="true" role="textbox" aria-label="作业内容" data-tags="${htmlEscape(selectedTagIds.join(","))}">${content}${renderInlineTagBadges(selectedTagIds)}</li>`;
+  return `<li class="homework-entry" data-tags="${htmlEscape(selectedTagIds.join(","))}"><div class="homework-entry-content" contenteditable="true" role="textbox" aria-label="作业内容">${content}</div><div class="homework-entry-tags">${renderInlineTagBadges(selectedTagIds)}</div></li>`;
 }
 
 function renderInlineTagBadges(selectedTagIds: string[]): string {
@@ -432,17 +489,18 @@ function renderInlineTagBadges(selectedTagIds: string[]): string {
     const tag = settings.Pages.Tags.items.find((item) => item.Id === id);
     if (!tag) return "";
     const color = /^#[0-9a-f]{6}$/i.test(tag.Color) ? tag.Color : DEFAULT_TAG_COLOR;
-    return `<span class="homework-tag-badge" contenteditable="false" style="--tag-color:${color};--tag-text-color:${getTagTextColor(color)}">${htmlEscape(tag.Name)}</span>`;
+    return `<span class="homework-tag-badge" style="--tag-color:${color};--tag-text-color:${getTagTextColor(color)}">${htmlEscape(tag.Name)}</span>`;
   }).join("");
 }
 
 function renderSelectedTagBadges(selectedTagIds: string[]): string {
-  return selectedTagIds.map((id) => {
+  const badges = selectedTagIds.map((id) => {
     const tag = settings.Pages.Tags.items.find((item) => item.Id === id);
     if (!tag) return "";
     const color = /^#[0-9a-f]{6}$/i.test(tag.Color) ? tag.Color : DEFAULT_TAG_COLOR;
     return `<span class="homework-tag-badge" style="--tag-color:${color};--tag-text-color:${getTagTextColor(color)}">${htmlEscape(tag.Name)}</span>`;
   }).join("");
+  return badges ? `<span class="subject-preview-tags">${badges}</span>` : "";
 }
 
 function getTagTextColor(hex: string): string {
@@ -499,6 +557,7 @@ function renderBasicPage(): string {
   return `
     <div class="settings-section-heading">${icon("settings")}<h2>基本</h2></div>
     <div class="settings-card toggle-card"><span class="setting-icon">${icon("pin")}</span><div class="setting-copy"><strong>窗口置底</strong><span>作业板固定在桌面底层，不会遮挡其他窗口。</span></div><span class="setting-fixed-value">始终开启</span></div>
+    <div class="settings-card toggle-card"><span class="setting-icon">${icon("quick")}</span><div class="setting-copy"><strong>开机自启</strong><span>登录系统后自动启动作业板。</span></div><button class="toggle-switch ${autostartEnabled ? "on" : ""}" type="button" role="switch" aria-checked="${autostartEnabled}" aria-label="开机自启" data-action="toggle-autostart" ${isTauri() ? "" : "disabled"}><span></span></button></div>
     <label class="settings-card input-card"><span class="setting-icon">${icon("image")}</span><span class="setting-copy"><strong>窗口标题</strong><span>在作业板窗口上显示的标题。</span></span><input class="settings-inline-input" data-setting="windowTitle" maxlength="24" value="${htmlEscape(basic.windowTitle)}" aria-label="窗口标题"></label>
     <label class="settings-card input-card export-path-card"><span class="setting-icon">${icon("quick")}</span><span class="setting-copy"><strong>快捷导出图片路径</strong><span>选择图片保存目录；留空时使用系统图片目录。</span></span><input class="settings-inline-input path-input" data-setting="quickExportPath" value="${htmlEscape(basic.quickExportPath)}" placeholder="留空则保存到图片文件夹" aria-label="快捷导出图片路径"></label>
     <div class="settings-section-heading secondary-heading">${icon("pin")}<h2>窗口行为</h2></div>
@@ -522,7 +581,7 @@ function renderSubjectsPage(): string {
 
 function renderTagsPage(): string {
   return `
-    <div class="subjects-heading"><div><span class="page-eyebrow">HOMEWORK LABELS</span><h2>标签</h2><p>自定义作业标签的名称和颜色，标签会显示在每条作业旁。</p></div></div>
+    <div class="subjects-heading"><div><span class="page-eyebrow">HOMEWORK LABELS</span><h2>标签</h2><p>自定义作业标签的名称和颜色，标签会显示在每条作业下方。</p></div></div>
     <form class="tag-add-form" id="tag-add-form">
       <input class="tag-name-input" name="name" maxlength="24" placeholder="添加标签名称" aria-label="标签名称">
       <label class="tag-color-picker" title="选择标签颜色"><span>颜色</span><input type="color" name="color" value="${DEFAULT_TAG_COLOR}" aria-label="新标签颜色"></label>
@@ -645,10 +704,29 @@ async function handleBoardAction(action: string, subjectId?: string): Promise<vo
       renderBoard();
       break;
     case "export":
-      await exportBoard(false);
+      menuOpen = false;
+      exportStatusMessage = "";
+      exportStatusIsError = false;
+      shareStatusMessage = "";
+      shareStatusIsError = false;
+      if (isTauri()) await openPopup("export");
+      else {
+        resolvedQuickExportPath = settings.Pages.Basic.quickExportPath || "浏览器默认下载目录";
+        renderExportWindow();
+      }
       break;
     case "quick-export":
-      await exportBoard(true);
+      await exportBoardToQuickPath();
+      break;
+    case "custom-export":
+      await exportBoardToCustomPath();
+      break;
+    case "share-image":
+      await shareBoardWithWeChat();
+      break;
+    case "close-export":
+      if (viewMode === "export") await closeCurrentWindow();
+      else renderBoard();
       break;
     case "minimize":
       if (isTauri()) await getCurrentWindow().hide();
@@ -686,17 +764,16 @@ async function openSubjectEditor(subjectId: string | undefined, expiredOnly: boo
     item.SubjectId === subject.Id && isHomeworkExpired(item) === expiredOnly
   ));
   renderBoard();
-  document.querySelector<HTMLElement>(".homework-entry")?.focus();
+  document.querySelector<HTMLElement>(".homework-entry-content")?.focus();
 }
 
 function getEditorLines(): Array<{ ContentHtml: string; Tags: string[] }> {
   const editor = document.querySelector<HTMLElement>("#rich-editor");
   if (!editor) return [];
   return Array.from(editor.querySelectorAll<HTMLLIElement>(".homework-entry")).map((line) => {
-    const content = line.cloneNode(true) as HTMLLIElement;
-    content.querySelectorAll(".homework-tag-badge").forEach((badge) => badge.remove());
+    const content = line.querySelector<HTMLElement>(".homework-entry-content");
     return {
-      ContentHtml: sanitizeRichHtml(content.innerHTML),
+      ContentHtml: sanitizeRichHtml(content?.innerHTML ?? ""),
       Tags: (line.dataset.tags ?? "").split(",").filter((tagId) => (
         tagId && settings.Pages.Tags.items.some((tag) => tag.Id === tagId)
       )),
@@ -818,15 +895,15 @@ function attachEditorEvents(): void {
     button.addEventListener("click", () => {
       const line = getActiveEditorLine(editor);
       if (!line) return;
-      line.focus();
+      getHomeworkContent(line).focus();
       document.execCommand(button.dataset.format ?? "", false);
-      line.focus();
+      getHomeworkContent(line).focus();
     });
   });
   document.querySelector<HTMLInputElement>("[data-color-picker]")?.addEventListener("input", (event) => {
     const line = getActiveEditorLine(editor);
     if (!line) return;
-    line.focus();
+    getHomeworkContent(line).focus();
     document.execCommand("foreColor", false, (event.currentTarget as HTMLInputElement).value);
   });
   root?.querySelectorAll<HTMLButtonElement>("[data-color]").forEach((button) => {
@@ -834,7 +911,7 @@ function attachEditorEvents(): void {
     button.addEventListener("click", () => {
       const line = getActiveEditorLine(editor);
       if (!line) return;
-      line.focus();
+      getHomeworkContent(line).focus();
       document.execCommand("foreColor", false, button.dataset.color ?? "#000000");
     });
   });
@@ -851,7 +928,7 @@ function attachEditorEvents(): void {
       entry.dataset.tags = [...selectedTags].join(",");
       renderLineTagBadges(entry, [...selectedTags]);
       updateTagControlState(editor, entry);
-      entry.focus();
+      getHomeworkContent(entry).focus();
       placeCaretBeforeTags(entry);
     });
   });
@@ -923,19 +1000,24 @@ function getActiveEditorLine(editor: HTMLElement | null): HTMLElement | null {
   return editor.querySelector<HTMLElement>(".homework-entry");
 }
 
+function getHomeworkContent(line: HTMLElement): HTMLElement {
+  const content = line.querySelector<HTMLElement>(".homework-entry-content");
+  if (!content) throw new Error("作业内容编辑区域不存在");
+  return content;
+}
+
 function focusEditorAtSelection(editor: HTMLElement | null): HTMLElement | null {
   const line = getActiveEditorLine(editor);
   if (!line) return null;
+  const content = getHomeworkContent(line);
   const selection = window.getSelection();
-  if (selection?.rangeCount && line.contains(selection.anchorNode)) {
-    line.focus();
+  if (selection?.rangeCount && content.contains(selection.anchorNode)) {
+    content.focus();
     return line;
   }
-  line.focus();
+  content.focus();
   const range = document.createRange();
-  range.selectNodeContents(line);
-  const lastBadge = line.querySelector(".homework-tag-badge:last-of-type");
-  if (lastBadge) range.setStartBefore(lastBadge);
+  range.selectNodeContents(content);
   range.collapse(false);
   selection?.removeAllRanges();
   selection?.addRange(range);
@@ -954,107 +1036,80 @@ function insertEditorNewLine(editor: HTMLElement | null): void {
 }
 
 function splitEditorLine(lineEditor: HTMLElement): void {
+  const content = getHomeworkContent(lineEditor);
   const selection = window.getSelection();
   const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
-  if (!range || !lineEditor.contains(range.startContainer)) return;
-  const tags = (lineEditor.dataset.tags ?? "").split(",").filter(Boolean);
-  const firstBadge = lineEditor.querySelector(".homework-tag-badge");
-  if (firstBadge && range.compareBoundaryPoints(Range.START_TO_START, (() => {
-    const end = document.createRange();
-    end.setStartBefore(firstBadge);
-    end.collapse(true);
-    return end;
-  })()) > 0) {
-    range.setStartBefore(firstBadge);
-  }
+  if (!range || !content.contains(range.startContainer)) return;
   range.deleteContents();
   const remainderRange = range.cloneRange();
-  if (firstBadge) remainderRange.setEndBefore(firstBadge);
-  else remainderRange.setEnd(lineEditor, lineEditor.childNodes.length);
+  remainderRange.setEnd(content, content.childNodes.length);
   const remainder = remainderRange.extractContents();
-  lineEditor.querySelectorAll(".homework-tag-badge").forEach((badge) => badge.remove());
-  renderLineTagBadges(lineEditor, tags);
   const template = document.createElement("ul");
   template.innerHTML = renderHomeworkLine("", []);
   const nextEntry = template.firstElementChild;
   if (!(nextEntry instanceof HTMLLIElement)) return;
-  nextEntry.replaceChildren(remainder);
-  if (!nextEntry.hasChildNodes()) nextEntry.innerHTML = "<br>";
+  const nextContent = getHomeworkContent(nextEntry);
+  nextContent.replaceChildren(remainder);
+  if (!nextContent.hasChildNodes()) nextContent.innerHTML = "<br>";
   lineEditor.after(nextEntry);
   const nextRange = document.createRange();
-  nextRange.selectNodeContents(nextEntry);
+  nextRange.selectNodeContents(nextContent);
   nextRange.collapse(true);
-  nextEntry.focus();
+  nextContent.focus();
   selection?.removeAllRanges();
   selection?.addRange(nextRange);
 }
 
 function renderLineTagBadges(line: HTMLElement, tagIds: string[]): void {
-  line.querySelectorAll(".homework-tag-badge").forEach((badge) => badge.remove());
-  const template = document.createElement("div");
-  template.innerHTML = renderInlineTagBadges(tagIds);
-  line.append(...Array.from(template.childNodes));
+  const tagContainer = line.querySelector<HTMLElement>(".homework-entry-tags");
+  if (tagContainer) tagContainer.innerHTML = renderInlineTagBadges(tagIds);
 }
 
 function placeCaretBeforeTags(line: HTMLElement): void {
   const selection = window.getSelection();
   const range = document.createRange();
-  const firstBadge = line.querySelector(".homework-tag-badge");
-  if (firstBadge) range.setStartBefore(firstBadge);
-  else range.selectNodeContents(line);
+  const content = getHomeworkContent(line);
+  range.selectNodeContents(content);
   range.collapse(false);
   selection?.removeAllRanges();
   selection?.addRange(range);
 }
 
 function mergeEditorLineBackward(line: HTMLElement): boolean {
+  const content = getHomeworkContent(line);
   const selection = window.getSelection();
   if (!selection?.rangeCount) return false;
   const range = selection.getRangeAt(0);
-  if (!range.collapsed || !line.contains(range.startContainer)) return false;
+  if (!range.collapsed || !content.contains(range.startContainer)) return false;
   const start = document.createRange();
-  start.selectNodeContents(line);
+  start.selectNodeContents(content);
   start.collapse(true);
   if (range.compareBoundaryPoints(Range.START_TO_START, start) !== 0) return false;
   const previous = line.previousElementSibling as HTMLElement | null;
   if (!previous?.classList.contains("homework-entry")) return false;
+  const previousContent = getHomeworkContent(previous);
   const mergedTags = new Set([
     ...(previous.dataset.tags ?? "").split(",").filter(Boolean),
     ...(line.dataset.tags ?? "").split(",").filter(Boolean),
   ]);
-  const currentContent = line.cloneNode(true) as HTMLElement;
-  currentContent.querySelectorAll(".homework-tag-badge").forEach((badge) => badge.remove());
-  const previousContent = previous.cloneNode(true) as HTMLElement;
-  previousContent.querySelectorAll(".homework-tag-badge").forEach((badge) => badge.remove());
-  const currentIsEmpty = !currentContent.textContent?.trim();
+  const currentIsEmpty = !content.textContent?.trim();
   const previousIsEmpty = !previousContent.textContent?.trim();
   const fragment = document.createDocumentFragment();
-  const contentNodes = Array.from(line.childNodes).filter((node) => (
-    !(node instanceof HTMLElement && node.classList.contains("homework-tag-badge"))
-      && !(currentIsEmpty && node instanceof HTMLBRElement)
+  const contentNodes = Array.from(content.childNodes).filter((node) => (
+    !(currentIsEmpty && node instanceof HTMLBRElement)
   ));
   contentNodes.forEach((node) => fragment.append(node));
-  if (previousIsEmpty) previous.querySelectorAll(":scope > br").forEach((placeholder) => placeholder.remove());
-  const previousBadges = previous.querySelector(".homework-tag-badge");
-  const insertionPoint = document.createRange();
-  if (previousBadges) insertionPoint.setStartBefore(previousBadges);
-  else {
-    insertionPoint.selectNodeContents(previous);
-    insertionPoint.collapse(false);
-  }
-  insertionPoint.collapse(true);
+  if (previousIsEmpty) previousContent.replaceChildren();
   const lastMovedNode = fragment.lastChild;
-  insertionPoint.insertNode(fragment);
+  previousContent.append(fragment);
   previous.dataset.tags = [...mergedTags].join(",");
   renderLineTagBadges(previous, [...mergedTags]);
   line.remove();
-  if (lastMovedNode?.parentNode === previous) insertionPoint.setStartAfter(lastMovedNode);
-  else {
-    const previousBadge = previous.querySelector(".homework-tag-badge");
-    if (previousBadge) insertionPoint.setStartBefore(previousBadge);
-  }
+  const insertionPoint = document.createRange();
+  if (lastMovedNode?.parentNode === previousContent) insertionPoint.setStartAfter(lastMovedNode);
+  else insertionPoint.selectNodeContents(previousContent);
   insertionPoint.collapse(true);
-  previous.focus();
+  previousContent.focus();
   selection.removeAllRanges();
   selection.addRange(insertionPoint);
   const editor = document.querySelector<HTMLElement>("#rich-editor");
@@ -1130,6 +1185,8 @@ function attachSettingsEvents(): void {
         } else {
           renderBoard();
         }
+      } else if (action === "toggle-autostart") {
+        void toggleAutostart();
       } else if (action === "add-subject") {
         subjectDialogOpen = null;
         renderSettings();
@@ -1183,6 +1240,18 @@ function attachSettingsEvents(): void {
       });
     }
   });
+}
+
+async function toggleAutostart(): Promise<void> {
+  const nextEnabled = !autostartEnabled;
+  try {
+    if (nextEnabled) await enableAutostart();
+    else await disableAutostart();
+    autostartEnabled = nextEnabled;
+    renderSettings();
+  } catch (error) {
+    showToast(`设置开机自启失败：${String(error)}`);
+  }
 }
 
 async function updateSetting(input: HTMLInputElement): Promise<void> {
@@ -1358,68 +1427,437 @@ async function resizeForZoom(): Promise<void> {
 function serializeBoardSvg(): string {
   const width = 720;
   const contentScale = settings.Pages.Basic.contentScale / 100;
+  const padding = 16;
+  const cardWidth = 280;
+  const cardGap = 12;
+  const cardInnerWidth = cardWidth - 30;
+  const fontFamily = "Segoe UI, Noto Sans SC, Microsoft YaHei, sans-serif";
+  const textCanvas = document.createElement("canvas");
+  const measureContext = textCanvas.getContext("2d");
+  if (!measureContext) throw new Error("当前环境不支持图片导出");
+
+  type TextStyle = { bold: boolean; italic: boolean; underline: boolean; color: string };
+  type TextRun = { text: string; style: TextStyle };
+  type TextLine = TextRun[];
+  const defaultTextStyle: TextStyle = {
+    bold: false,
+    italic: false,
+    underline: false,
+    color: "#000000",
+  };
+  const fontFor = (style: TextStyle, size: number): string => (
+    `${style.italic ? "italic " : ""}${style.bold ? "700" : "400"} ${size}px ${fontFamily}`
+  );
+  const measureText = (text: string, style: TextStyle, size: number): number => {
+    measureContext.font = fontFor(style, size);
+    return measureContext.measureText(text).width;
+  };
+  const getTextLines = (html: string, maxWidth: number, size: number): TextLine[] => {
+    const parsed = new DOMParser().parseFromString(sanitizeRichHtml(html), "text/html");
+    const tokens: Array<TextRun | null> = [];
+    const collect = (node: Node, style: TextStyle): void => {
+      if (node.nodeType === Node.TEXT_NODE) {
+        const text = (node.textContent ?? "").replace(/\s+/g, " ");
+        if (text) tokens.push({ text, style });
+        return;
+      }
+      if (!(node instanceof HTMLElement)) return;
+      if (node.tagName === "BR") {
+        tokens.push(null);
+        return;
+      }
+      const nextStyle = { ...style };
+      if (node.tagName === "B" || node.tagName === "STRONG") nextStyle.bold = true;
+      if (node.tagName === "I" || node.tagName === "EM") nextStyle.italic = true;
+      if (node.tagName === "U") nextStyle.underline = true;
+      if (node.tagName === "SPAN" && node.style.color) nextStyle.color = node.style.color;
+      Array.from(node.childNodes).forEach((child) => collect(child, nextStyle));
+    };
+    Array.from(parsed.body.childNodes).forEach((node) => collect(node, defaultTextStyle));
+
+    const lines: TextLine[] = [];
+    let line: TextLine = [];
+    let lineWidth = 0;
+    const addCharacter = (character: string, style: TextStyle): void => {
+      if (!lineWidth && character === " ") return;
+      const characterWidth = measureText(character, style, size);
+      if (lineWidth + characterWidth > maxWidth && line.length) {
+        if (/[，。！？；：、）》】」』,.!?;:)\]}]/.test(character) && line.length) {
+          const previous = line[line.length - 1];
+          const previousCharacters = Array.from(previous.text);
+          const movedCharacter = previousCharacters.pop();
+          if (movedCharacter) {
+            previous.text = previousCharacters.join("");
+            if (!previous.text) line.pop();
+            lineWidth -= measureText(movedCharacter, previous.style, size);
+            lines.push(line);
+            line = [{ text: movedCharacter, style: previous.style }];
+            lineWidth = measureText(movedCharacter, previous.style, size);
+          } else {
+            lines.push(line);
+            line = [];
+            lineWidth = 0;
+          }
+        } else {
+          lines.push(line);
+          line = [];
+          lineWidth = 0;
+        }
+        if (character === " ") return;
+      }
+      const previous = line[line.length - 1];
+      if (previous
+        && previous.style.bold === style.bold
+        && previous.style.italic === style.italic
+        && previous.style.underline === style.underline
+        && previous.style.color === style.color) {
+        previous.text += character;
+      } else {
+        line.push({ text: character, style });
+      }
+      lineWidth += characterWidth;
+    };
+    for (const token of tokens) {
+      if (token === null) {
+        lines.push(line);
+        line = [];
+        lineWidth = 0;
+        continue;
+      }
+      for (const character of Array.from(token.text)) addCharacter(character, token.style);
+    }
+    if (line.length || !lines.length || tokens[tokens.length - 1] === null) lines.push(line);
+    return lines;
+  };
+  const renderTextLines = (
+    lines: TextLine[],
+    x: number,
+    top: number,
+    size: number,
+    lineHeight: number,
+  ): string => lines.map((line, lineIndex) => {
+    let textX = x;
+    const baseline = top + lineIndex * lineHeight + size;
+    return line.map((run) => {
+      const runWidth = measureText(run.text, run.style, size);
+      const markup = `<text x="${textX}" y="${baseline}" font-family="${fontFamily}" font-size="${size}" font-weight="${run.style.bold ? 700 : 400}" font-style="${run.style.italic ? "italic" : "normal"}" text-decoration="${run.style.underline ? "underline" : "none"}" fill="${htmlEscape(run.style.color)}" xml:space="preserve">${htmlEscape(run.text)}</text>`;
+      textX += runWidth;
+      return markup;
+    }).join("");
+  }).join("");
+  const truncateText = (text: string, maxWidth: number, style: TextStyle, size: number): string => {
+    if (measureText(text, style, size) <= maxWidth) return text;
+    let shortened = "";
+    for (const character of Array.from(text)) {
+      if (measureText(`${shortened}${character}…`, style, size) > maxWidth) break;
+      shortened += character;
+    }
+    return `${shortened}…`;
+  };
+  const blendWithWhite = (hex: string, amount: number): string => {
+    const channels = [1, 3, 5].map((offset) => Number.parseInt(hex.slice(offset, offset + 2), 16));
+    return `#${channels.map((channel) => (
+      Math.round(channel * amount + 255 * (1 - amount)).toString(16).padStart(2, "0")
+    )).join("")}`;
+  };
+  const validColor = (color: string): string => (
+    /^#[0-9a-f]{6}$/i.test(color) ? color : DEFAULT_TAG_COLOR
+  );
+
   const boardGroups = settings.Pages.Subjects.items
     .map((subject) => ({
       subject,
-      items: Object.values(homework).filter((item) => item.SubjectId === subject.Id),
+      items: Object.values(homework).filter((item) => (
+        item.SubjectId === subject.Id && isHomeworkExpired(item) === viewingExpired
+      )),
     }))
     .filter(({ items }) => items.length);
-  const lineCount = boardGroups.reduce((total, group) => total + group.items.length + 1, 0);
-  const height = Math.max(220, lineCount * 44 + 70);
-  let y = 48;
-  const text = boardGroups.map(({ subject, items }) => {
-    const heading = `<text x="28" y="${y}" font-size="${28 * contentScale}" font-weight="700" fill="#24364b">${htmlEscape(subject.Name)}</text>`;
-    y += 38;
-    const lines = items.map((item) => {
-      const textNode = document.createElement("div");
-      textNode.innerHTML = sanitizeRichHtml(item.ContentHtml);
-      const safeText = htmlEscape(textNode.textContent ?? "");
-      const line = `<text x="54" y="${y}" font-size="${22 * contentScale}" fill="#293b50">· ${safeText}</text>`;
-      y += 38;
-      return line;
+  const contentFontSize = 18 * contentScale;
+  const contentLineHeight = contentFontSize * 1.5;
+  const countFontSize = 11 * contentScale;
+  const dueFontSize = 11 * contentScale;
+  const tagFontSize = 12 * contentScale;
+  const tagLineHeight = tagFontSize * 1.3;
+  const tagPaddingX = 12 * contentScale;
+  const tagPaddingY = 3 * contentScale;
+  const tagMinHeight = 26 * contentScale;
+  const tagGap = 6 * contentScale;
+  const tagRowGap = 5 * contentScale;
+  const cardMarkup = boardGroups.map(({ subject, items }) => {
+    const itemLayouts = items.map((item) => {
+      const lines = getTextLines(item.ContentHtml, cardInnerWidth - 20, contentFontSize);
+      const tagRows: Array<Array<{ tag: HomeworkTag; width: number; height: number; lines: TextLine[] }>> = [];
+      const tagRowHeights: number[] = [];
+      let tagRow: Array<{ tag: HomeworkTag; width: number; height: number; lines: TextLine[] }> = [];
+      let tagRowWidth = 0;
+      const addTagRow = (): void => {
+        tagRows.push(tagRow);
+        tagRowHeights.push(Math.max(...tagRow.map(({ height }) => height)));
+        tagRow = [];
+        tagRowWidth = 0;
+      };
+      for (const tagId of item.Tags ?? []) {
+        const tag = settings.Pages.Tags.items.find((candidate) => candidate.Id === tagId);
+        if (!tag) continue;
+        const tagWidth = Math.min(cardInnerWidth, measureText(tag.Name, defaultTextStyle, tagFontSize) + tagPaddingX * 2 + 2);
+        const tagLines = getTextLines(htmlEscape(tag.Name), tagWidth - tagPaddingX * 2 - 2, tagFontSize);
+        const tagHeight = Math.max(tagMinHeight, tagLines.length * tagLineHeight + tagPaddingY * 2 + 2);
+        if (tagRow.length && tagRowWidth + tagGap + tagWidth > cardInnerWidth) {
+          addTagRow();
+        }
+        tagRow.push({ tag, width: tagWidth, height: tagHeight, lines: tagLines });
+        tagRowWidth += (tagRow.length > 1 ? tagGap : 0) + tagWidth;
+      }
+      if (tagRow.length) addTagRow();
+      const textHeight = Math.max(1, lines.length) * contentLineHeight;
+      const tagHeight = tagRowHeights.reduce((total, height) => total + height, 0)
+        + Math.max(0, tagRows.length - 1) * tagRowGap
+        + (tagRows.length ? tagRowGap : 0);
+      return {
+        lines,
+        tagRows,
+        tagRowHeights,
+        textHeight,
+        height: textHeight + tagHeight,
+      };
+    });
+    const previewHeight = Math.max(
+      38,
+      itemLayouts.reduce((total, item) => total + item.height, 0) + Math.max(0, itemLayouts.length - 1) * 3,
+    );
+    const headingFontSize = 18 * contentScale;
+    const headingHeight = Math.max(22, headingFontSize * 1.25);
+    const dueLineHeight = dueFontSize * 1.3;
+    const height = Math.max(
+      128,
+      14 + headingHeight + 8 + previewHeight + 8 + 5 + 1 + dueLineHeight + 12 + 2,
+    );
+    const titleStyle: TextStyle = { ...defaultTextStyle, bold: true, color: "#263746" };
+    const titleMaxWidth = cardWidth - 30 - measureText(`${items.length} 条作业`, defaultTextStyle, countFontSize) - 8 - 16;
+    const title = truncateText(subject.Name, titleMaxWidth, titleStyle, headingFontSize);
+    const count = `${items.length} 条作业`;
+    const previewTop = 14 + headingHeight + 8;
+    let itemTop = previewTop;
+    const itemMarkup = itemLayouts.map(({ lines, tagRows, tagRowHeights, textHeight, height: itemHeight }) => {
+      const textX = 36;
+      let markup = `<text x="17" y="${itemTop + contentFontSize}" font-family="${fontFamily}" font-size="${20 * contentScale}" fill="#000000">·</text>`;
+      markup += renderTextLines(lines, textX, itemTop, contentFontSize, contentLineHeight);
+      let tagTop = itemTop + textHeight + (tagRows.length ? tagRowGap : 0);
+      for (const [rowIndex, row] of tagRows.entries()) {
+        let tagX = 15;
+        for (const { tag, width: tagWidth, height: tagHeight, lines: tagLines } of row) {
+          const color = validColor(tag.Color);
+          const textBlockHeight = tagLines.length * tagLineHeight;
+          const textTop = tagTop + (tagHeight - textBlockHeight) / 2;
+          markup += `<rect x="${tagX}" y="${tagTop}" width="${tagWidth}" height="${tagHeight}" rx="${tagHeight / 2}" fill="${blendWithWhite(color, 0.13)}" stroke="${blendWithWhite(color, 0.52)}"/>`;
+          tagLines.forEach((line, lineIndex) => {
+            const lineWidth = line.reduce((total, run) => total + measureText(run.text, run.style, tagFontSize), 0);
+            const coloredLine = line.map((run) => ({
+              ...run,
+              style: { ...run.style, color },
+            }));
+            markup += renderTextLines(
+              [coloredLine],
+              tagX + (tagWidth - lineWidth) / 2,
+              textTop + lineIndex * tagLineHeight,
+              tagFontSize,
+              tagLineHeight,
+            );
+          });
+          tagX += tagWidth + tagGap;
+        }
+        tagTop += tagRowHeights[rowIndex] + tagRowGap;
+      }
+      itemTop += itemHeight + 3;
+      return markup;
     }).join("");
-    y += 8;
-    return heading + lines;
-  }).join("");
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="#edf5fc"/><rect width="100%" height="40" fill="#0878d1"/><text x="18" y="27" fill="white" font-size="19" font-weight="700">${htmlEscape(settings.Pages.Basic.windowTitle)}</text>${text}</svg>`;
+    const dueLineY = height - 12 - dueLineHeight - 5 - 1;
+    const dueBaseline = height - 12 - (dueLineHeight - dueFontSize) / 2;
+    const markup = `<g transform="translate(0 0)"><rect width="${cardWidth}" height="${height}" rx="7" fill="#ffffff" stroke="#b6c8d6"/><text x="15" y="${14 + headingFontSize}" font-family="${fontFamily}" font-size="${headingFontSize}" font-weight="650" fill="#263746">${htmlEscape(title)}</text><text x="${cardWidth - 15}" y="${14 + countFontSize}" text-anchor="end" font-family="${fontFamily}" font-size="${countFontSize}" fill="#798895">${htmlEscape(count)}</text>${itemMarkup}<line x1="15" y1="${dueLineY}" x2="${cardWidth - 15}" y2="${dueLineY}" stroke="#edf0f2"/><text x="15" y="${dueBaseline}" font-family="${fontFamily}" font-size="${dueFontSize}" fill="#86939d">过期时间 · ${htmlEscape(items[0].DueAt)}</text></g>`;
+    return { markup, height };
+  });
+
+  const columns = Math.max(1, Math.floor((width - padding * 2 + cardGap) / (cardWidth + cardGap)));
+  let contentTop = 42 + 15;
+  let gridMarkup = "";
+  if (viewingExpired) {
+    contentTop += 30;
+    gridMarkup += `<text x="${padding}" y="${42 + 15 + 18}" font-family="${fontFamily}" font-size="18" font-weight="600" fill="#17212b">过期作业</text>`;
+  }
+  let contentHeight = 160;
+  if (cardMarkup.length) {
+    const rows: typeof cardMarkup[] = [];
+    for (let index = 0; index < cardMarkup.length; index += columns) {
+      rows.push(cardMarkup.slice(index, index + columns));
+    }
+    let rowTop = contentTop;
+    for (const row of rows) {
+      const rowHeight = Math.max(...row.map((card) => card.height));
+      row.forEach((card, column) => {
+        const x = padding + column * (cardWidth + cardGap);
+        gridMarkup += `<g transform="translate(${x} ${rowTop})">${card.markup}</g>`;
+      });
+      rowTop += rowHeight + cardGap;
+    }
+    contentHeight = rowTop - contentTop - cardGap;
+  } else {
+    const emptyTitle = viewingExpired ? "没有过期作业" : "还没有作业";
+    const emptyDescription = viewingExpired ? "过期作业会在这里保留一天。" : "点击底部“布置”给科目添加作业。";
+    const centerX = width / 2;
+    const centerY = contentTop + 80;
+    gridMarkup += `<circle cx="${centerX}" cy="${centerY - 28}" r="19" fill="#ffffff" stroke="#d7e5ef"/><text x="${centerX}" y="${centerY - 23}" text-anchor="middle" font-family="${fontFamily}" font-size="20" fill="#448bc1">⌖</text><text x="${centerX}" y="${centerY + 8}" text-anchor="middle" font-family="${fontFamily}" font-size="17" font-weight="600" fill="#43586b">${htmlEscape(emptyTitle)}</text><text x="${centerX}" y="${centerY + 34}" text-anchor="middle" font-family="${fontFamily}" font-size="12" fill="#687786">${htmlEscape(emptyDescription)}</text>`;
+  }
+  const height = Math.ceil(contentTop + contentHeight + 20 + 2);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="${width}" height="${height}" fill="#edf4fc"/><rect width="${width}" height="42" fill="#0878d1"/><text x="13" y="27" font-family="${fontFamily}" font-size="17" font-weight="700" fill="#ffffff">${htmlEscape(settings.Pages.Basic.windowTitle)}</text>${gridMarkup}<rect x="0.5" y="0.5" width="${width - 1}" height="${height - 1}" fill="none" stroke="#d4e0ea"/></svg>`;
 }
 
-async function exportBoard(quick: boolean): Promise<void> {
+async function createBoardPngBlob(): Promise<Blob> {
+  const svg = new Blob([serializeBoardSvg()], { type: "image/svg+xml;charset=utf-8" });
+  const imageUrl = URL.createObjectURL(svg);
   try {
-    const svg = new Blob([serializeBoardSvg()], { type: "image/svg+xml;charset=utf-8" });
     const image = new Image();
-    image.src = URL.createObjectURL(svg);
-    await new Promise<void>((resolve, reject) => {
+    const imageLoaded = new Promise<void>((resolve, reject) => {
       image.onload = () => resolve();
       image.onerror = () => reject(new Error("无法生成作业板图片"));
     });
+    image.src = imageUrl;
+    await imageLoaded;
     const canvas = document.createElement("canvas");
     canvas.width = image.naturalWidth;
     canvas.height = image.naturalHeight;
     const context = canvas.getContext("2d");
     if (!context) throw new Error("当前环境不支持图片导出");
     context.drawImage(image, 0, 0);
-    URL.revokeObjectURL(image.src);
-    const blob = await new Promise<Blob>((resolve, reject) => {
+    return await new Promise<Blob>((resolve, reject) => {
       canvas.toBlob((result) => result ? resolve(result) : reject(new Error("图片编码失败")), "image/png");
     });
-    if (quick && isTauri()) {
-      const bytes = Array.from(new Uint8Array(await blob.arrayBuffer()));
-      const savedPath = await invoke<string>("save_export_image", {
-        directory: settings.Pages.Basic.quickExportPath || null,
-        bytes,
+  } finally {
+    URL.revokeObjectURL(imageUrl);
+  }
+}
+
+function openWeChatInBrowser(): void {
+  const link = document.createElement("a");
+  link.href = WECHAT_FILE_TRANSFER_URL;
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+async function shareBoardWithWeChat(): Promise<void> {
+  if (sharingImage) return;
+  sharingImage = true;
+  shareStatusMessage = "正在准备并复制作业图片…";
+  shareStatusIsError = false;
+  renderExportWindow();
+  try {
+    if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
+      throw new Error("当前环境不支持复制图片到剪贴板");
+    }
+    if (!isTauri()) openWeChatInBrowser();
+    const imageBlob = await createBoardPngBlob();
+    await navigator.clipboard.write([
+      new ClipboardItem({ "image/png": imageBlob }),
+    ]);
+    if (isTauri()) await openUrl(WECHAT_FILE_TRANSFER_URL);
+    shareStatusMessage = "作业图片已复制到剪贴板，微信文件传输助手已打开。";
+  } catch (error) {
+    shareStatusMessage = `分享失败：${String(error)}`;
+    shareStatusIsError = true;
+  } finally {
+    sharingImage = false;
+    renderExportWindow();
+  }
+}
+
+async function saveBoardImage(targetPath?: string): Promise<string> {
+  const image = new Uint8Array(await (await createBoardPngBlob()).arrayBuffer());
+  return invoke<string>("save_export_image", {
+    image: Array.from(image),
+    configuredPath: settings.Pages.Basic.quickExportPath,
+    fileName: exportFileName(),
+    targetPath: targetPath ?? null,
+  });
+}
+
+function exportFileName(): string {
+  const title = settings.Pages.Basic.windowTitle
+    .replace(/[<>:"\/\\|?*\u0000-\u001f]/g, "-")
+    .trim()
+    .replace(/[. ]+$/g, "") || "作业";
+  return `${title}-${localDateKey()}.png`;
+}
+
+async function exportBoardToQuickPath(): Promise<void> {
+  if (exportingImage) return;
+  exportingImage = true;
+  exportStatusMessage = "正在保存作业图片…";
+  exportStatusIsError = false;
+  renderExportWindow();
+  try {
+    if (isTauri()) {
+      const savedPath = await saveBoardImage();
+      resolvedQuickExportPath = await invoke<string>("get_quick_export_path", {
+        configuredPath: settings.Pages.Basic.quickExportPath,
       });
-      showToast(`图片已保存：${savedPath}`);
+      exportStatusMessage = `已保存到：${savedPath}`;
+    } else {
+      await downloadBoardImage();
+      exportStatusMessage = "作业图片已下载到浏览器的默认下载位置。";
+    }
+  } catch (error) {
+    exportStatusMessage = `快捷导出失败：${String(error)}`;
+    exportStatusIsError = true;
+  } finally {
+    exportingImage = false;
+    renderExportWindow();
+  }
+}
+
+async function exportBoardToCustomPath(): Promise<void> {
+  if (exportingImage) return;
+  exportingImage = true;
+  exportStatusMessage = "请选择作业图片的保存位置。";
+  exportStatusIsError = false;
+  renderExportWindow();
+  try {
+    if (!isTauri()) {
+      await downloadBoardImage();
+      exportStatusMessage = "浏览器不支持应用内保存窗口，作业图片已下载到默认下载位置。";
       return;
     }
-    const link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.download = `作业板-${new Date().toISOString().slice(0, 10)}.png`;
-    link.click();
-    URL.revokeObjectURL(link.href);
-    showToast(quick ? "快捷导出已下载图片" : "图片已导出");
+    const targetPath = await save({
+      defaultPath: exportFileName(),
+      filters: [{ name: "PNG 图片", extensions: ["png"] }],
+    });
+    if (!targetPath) {
+      exportStatusMessage = "已取消保存。";
+      return;
+    }
+    const savedPath = await saveBoardImage(targetPath);
+    exportStatusMessage = `已保存到：${savedPath}`;
   } catch (error) {
-    showToast(`导出失败：${String(error)}`);
+    exportStatusMessage = `手动导出失败：${String(error)}`;
+    exportStatusIsError = true;
+  } finally {
+    exportingImage = false;
+    renderExportWindow();
+  }
+}
+
+async function downloadBoardImage(): Promise<void> {
+  const imageUrl = URL.createObjectURL(await createBoardPngBlob());
+  try {
+    const link = document.createElement("a");
+    link.href = imageUrl;
+    link.download = "作业图片.png";
+    document.body.append(link);
+    link.click();
+    link.remove();
+  } finally {
+    URL.revokeObjectURL(imageUrl);
   }
 }
 
@@ -1456,9 +1894,33 @@ async function initialize(): Promise<void> {
       }
       root!.innerHTML = renderEditor(true);
       attachBoardEvents();
-      document.querySelector<HTMLElement>(".homework-entry")?.focus();
+      document.querySelector<HTMLElement>(".homework-entry-content")?.focus();
     } else if (viewMode === "settings") {
       renderSettings();
+      if (isTauri()) {
+        try {
+          autostartEnabled = await isAutostartEnabled();
+          renderSettings();
+        } catch (error) {
+          showToast(`读取开机自启状态失败：${String(error)}`);
+        }
+      }
+    } else if (viewMode === "export") {
+      renderExportWindow();
+      if (isTauri()) {
+        try {
+          resolvedQuickExportPath = await invoke<string>("get_quick_export_path", {
+            configuredPath: settings.Pages.Basic.quickExportPath,
+          });
+        } catch (error) {
+          exportStatusMessage = `读取快捷导出路径失败：${String(error)}`;
+          exportStatusIsError = true;
+        }
+        renderExportWindow();
+      } else {
+        resolvedQuickExportPath = settings.Pages.Basic.quickExportPath || "浏览器默认下载目录";
+        renderExportWindow();
+      }
     } else {
       renderBoard();
       await resizeForZoom();
