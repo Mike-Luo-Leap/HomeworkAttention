@@ -1,7 +1,7 @@
 <!--markdownlint-disable MD001 MD033 MD041 MD051-->
 
 <div align="center">
-![app-icon](https://github.com/Mike-Luo-Leap/HomeworkAttention/blob/master/src-tauri/icons/128x128%402x.png)
+<image src="HomeworkAttention/blob/master/src-tauri/icons/128x128%402x.png" height="128" width="128"/>
 
 # HomeworkAttention
 
