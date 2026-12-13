@@ -1,6 +1,7 @@
 <!--markdownlint-disable MD001 MD033 MD041 MD051-->
 
 <div align="center">
+![app-icon](https://github.com/Mike-Luo-Leap/HomeworkAttention/blob/master/src/assets/app-icon.svg)
 
 # HomeworkAttention
 
