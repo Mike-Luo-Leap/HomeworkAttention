@@ -17,7 +17,7 @@
         "title": "作业",
         "width": 540,
         "height": 360,
-        "minWidth": 390,
+        "minWidth": 260,
         "minHeight": 280,
         "decorations": false,
         "transparent": true,

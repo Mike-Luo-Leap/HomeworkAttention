@@ -71,7 +71,7 @@ fn restore_window_position(app: AppHandle, window: WebviewWindow) -> Result<(), 
     let current_size = window
         .inner_size()
         .map_err(|error| format!("Unable to determine the window size: {error}"))?;
-    let min_width = (390.0 * monitor.scale_factor()).ceil() as u32;
+    let min_width = (260.0 * monitor.scale_factor()).ceil() as u32;
     let min_height = (280.0 * monitor.scale_factor()).ceil() as u32;
     let width = saved_width
         .and_then(|size| u32::try_from(size).ok())
@@ -273,6 +273,172 @@ fn exit_application(app: AppHandle) {
     app.exit(0);
 }
 
+fn fit_window_to_work_area(window: &WebviewWindow, horizontal_shift: i32) -> Result<(), String> {
+    let monitor = match window.current_monitor() {
+        Ok(Some(monitor)) => Some(monitor),
+        _ => window.primary_monitor().map_err(|error| {
+            format!("Unable to read the monitor that hosts the popup window: {error}")
+        })?,
+    };
+    let Some(monitor) = monitor else {
+        return Ok(());
+    };
+    let work_area = monitor.work_area();
+    let size = window
+        .inner_size()
+        .map_err(|error| format!("Unable to read the popup window size: {error}"))?;
+    let width = size.width.min(work_area.size.width);
+    let height = size.height.min(work_area.size.height);
+    window
+        .set_size(PhysicalSize::new(width, height))
+        .map_err(|error| format!("Unable to fit the popup window on screen: {error}"))?;
+    let free_width = i32::try_from(work_area.size.width.saturating_sub(width)).unwrap_or(0);
+    let free_height = i32::try_from(work_area.size.height.saturating_sub(height)).unwrap_or(0);
+    let x = (work_area.position.x + free_width / 2 + horizontal_shift)
+        .clamp(work_area.position.x, work_area.position.x + free_width);
+    let y = work_area.position.y + free_height / 2;
+    window
+        .set_position(PhysicalPosition::new(x, y))
+        .map_err(|error| format!("Unable to center the popup window: {error}"))?;
+    Ok(())
+}
+
+#[repr(C)]
+struct ComGuid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+/// Shows (or hides) the modern Windows 10/11 touch keyboard through the
+/// undocumented `ITipInvocation` interface that the taskbar keyboard button uses.
+fn toggle_windows_touch_keyboard(window_handle: isize) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::mem::transmute;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(reserved: *const c_void, coinit: u32) -> i32;
+        fn CoCreateInstance(
+            class_id: *const ComGuid,
+            outer: *const c_void,
+            context: u32,
+            interface_id: *const ComGuid,
+            instance: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    // CLSID_UIHostNoLaunch and IID_ITipInvocation, as used by the Windows shell.
+    const CLSID_UI_HOST_NO_LAUNCH: ComGuid = ComGuid {
+        data1: 0x4ce5_76fa,
+        data2: 0x83dc,
+        data3: 0x4f88,
+        data4: [0x95, 0x1c, 0x9d, 0x07, 0x82, 0xb4, 0xe3, 0x76],
+    };
+    const IID_ITIP_INVOCATION: ComGuid = ComGuid {
+        data1: 0x37c9_94e7,
+        data2: 0x432b,
+        data3: 0x4834,
+        data4: [0xa2, 0xf7, 0xdc, 0xe1, 0xf1, 0x3b, 0x83, 0x4b],
+    };
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const CLSCTX_INPROC_SERVER: u32 = 0x1;
+    const RPC_E_CHANGED_MODE: i32 = -2147417850;
+
+    unsafe {
+        let init_result = CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED);
+        if init_result < 0 && init_result != RPC_E_CHANGED_MODE {
+            return Err(format!("COM init failed (0x{:08X})", init_result as u32));
+        }
+        let mut instance: *mut c_void = std::ptr::null_mut();
+        let create_result = CoCreateInstance(
+            &CLSID_UI_HOST_NO_LAUNCH,
+            std::ptr::null(),
+            CLSCTX_INPROC_SERVER,
+            &IID_ITIP_INVOCATION,
+            &mut instance,
+        );
+        if create_result < 0 || instance.is_null() {
+            return Err(format!(
+                "touch keyboard COM object failed (0x{:08X})",
+                create_result as u32
+            ));
+        }
+        let vtable = *(instance as *mut *mut usize);
+        let toggle: extern "system" fn(*mut c_void, isize) -> i32 = transmute(*vtable.add(3));
+        let release: extern "system" fn(*mut c_void) -> u32 = transmute(*vtable.add(2));
+        let toggle_result = toggle(instance, window_handle);
+        release(instance);
+        if toggle_result < 0 {
+            return Err(format!(
+                "touch keyboard toggle failed (0x{:08X})",
+                toggle_result as u32
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn launch_touch_keyboard_host() -> Result<(), String> {
+    // Launching the touch keyboard host shows the modern keyboard without
+    // toggling it off when it is already visible.
+    let common_program_files = std::env::var("CommonProgramFiles")
+        .map_err(|_| "CommonProgramFiles is not set".to_string())?;
+    let touch_keyboard = PathBuf::from(common_program_files)
+        .join("microsoft shared")
+        .join("ink")
+        .join("TabTip.exe");
+    if !touch_keyboard.exists() {
+        return Err(format!("{} is missing", touch_keyboard.display()));
+    }
+    tauri_plugin_opener::open_path(&touch_keyboard, None::<&str>)
+        .map_err(|error| format!("TabTip.exe: {error}"))
+}
+
+fn launch_classic_keyboard(failures: &mut Vec<String>) -> Option<String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(windir) = std::env::var("WINDIR") {
+        candidates.push(PathBuf::from(windir).join("System32").join("osk.exe"));
+    }
+    candidates.push(PathBuf::from(r"C:\Windows\System32\osk.exe"));
+    for candidate in candidates.iter().filter(|path| path.exists()) {
+        match tauri_plugin_opener::open_path(candidate, None::<&str>) {
+            Ok(()) => return Some("classic-keyboard".to_string()),
+            Err(error) => failures.push(format!("osk.exe: {error}")),
+        }
+    }
+    None
+}
+
+#[tauri::command]
+fn open_onscreen_keyboard(window: WebviewWindow) -> Result<String, String> {
+    let mut failures: Vec<String> = Vec::new();
+
+    match window.hwnd() {
+        Ok(handle) => match toggle_windows_touch_keyboard(handle.0 as isize) {
+            Ok(()) => return Ok("touch-keyboard".to_string()),
+            Err(error) => failures.push(error),
+        },
+        Err(error) => failures.push(format!("no window handle: {error}")),
+    }
+
+    if let Err(error) = launch_touch_keyboard_host() {
+        failures.push(error);
+    } else {
+        return Ok("touch-keyboard-host".to_string());
+    }
+
+    if let Some(keyboard) = launch_classic_keyboard(&mut failures) {
+        return Ok(keyboard);
+    }
+
+    Err(format!(
+        "Unable to start the Windows on-screen keyboard: {}",
+        failures.join("; ")
+    ))
+}
+
 #[tauri::command]
 async fn open_popup_window(
     app: AppHandle,
@@ -285,8 +451,8 @@ async fn open_popup_window(
             "settings".to_string(),
             "应用设置",
             "index.html?view=settings".to_string(),
-            1000.0,
-            720.0,
+            700.0,
+            520.0,
             520.0,
             420.0,
         ),
@@ -294,10 +460,10 @@ async fn open_popup_window(
             "export".to_string(),
             "导出作业图片",
             "index.html?view=export".to_string(),
-            1000.0,
-            720.0,
-            820.0,
-            560.0,
+            750.0,
+            500.0,
+            620.0,
+            420.0,
         ),
         "editor" => {
             let subject_id = subject_id.ok_or_else(|| "Missing homework subject id".to_string())?;
@@ -317,10 +483,10 @@ async fn open_popup_window(
                 },
                 "布置作业",
                 format!("index.html?view=editor&subjectId={subject_id}&expiredOnly={expired_only}"),
-                900.0,
-                620.0,
+                720.0,
+                500.0,
                 520.0,
-                420.0,
+                460.0,
             )
         }
         _ => return Err("Unsupported popup window".to_string()),
@@ -344,8 +510,11 @@ async fn open_popup_window(
         .decorations(true)
         .skip_taskbar(true)
         .build()
-        .map_err(|error| format!("Unable to open the popup window: {error}"))?;
-    Ok(())
+        .map_err(|error| format!("Unable to open the popup window: {error}"))
+        .and_then(|window| {
+            let horizontal_shift = if view == "editor" { -80 } else { 0 };
+            fit_window_to_work_area(&window, horizontal_shift)
+        })
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -394,6 +563,7 @@ pub fn run() {
             get_quick_export_path,
             save_export_image,
             exit_application,
+            open_onscreen_keyboard,
             open_popup_window,
             restore_window_position,
             save_window_position
