@@ -170,6 +170,10 @@ function confirmAction(
 
 function renderBoard(): void {
   if (!root) return;
+  if (onboardingActive) {
+    renderSettings();
+    return;
+  }
   const basic = settings.Pages.Basic;
   const subjects = settings.Pages.Subjects.items;
   const subjectsWithHomework = subjects
@@ -1797,7 +1801,7 @@ async function initialize(): Promise<void> {
     ]);
     settings = normalizeSettings(loadedSettings);
     if (loadedSettings === null) settings.Pages.Basic.onboardingCompleted = false;
-    onboardingActive = viewMode === null && !settings.Pages.Basic.onboardingCompleted;
+    onboardingActive = viewMode === null && loadedSettings === null;
     applyTheme();
     homework = loadedHomework ?? {};
     currentVersion = isTauri() ? await getVersion() : "0.1.0";

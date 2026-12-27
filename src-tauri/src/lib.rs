@@ -520,6 +520,14 @@ async fn open_popup_window(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            reveal_board(app);
+            if let Some(window) = app.get_webview_window("main") {
+                if let Err(error) = window.set_focus() {
+                    eprintln!("Unable to focus the homework board: {error}");
+                }
+            }
+        }))
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
