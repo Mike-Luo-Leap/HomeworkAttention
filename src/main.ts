@@ -1,89 +1,39 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
+import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow, PhysicalPosition, PhysicalSize } from "@tauri-apps/api/window";
 import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart";
 import { save } from "@tauri-apps/plugin-dialog";
+import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { openUrl } from "@tauri-apps/plugin-opener";
-
-type Subject = { Id: string; Name: string };
-type Templates = { Common: string[]; BySubject: Record<string, string[]>; Keypad: string[] };
-type HomeworkTag = { Id: string; Name: string; Color: string };
-type HomeworkItem = {
-  Id: string;
-  SubjectId: string;
-  ContentHtml: string;
-  DueAt: string;
-  CreatedAt: string;
-  UpdatedAt: string;
-  Tags?: string[];
-};
-type Settings = {
-  Pages: {
-    Basic: {
-      alwaysOnBottom: boolean;
-      windowTitle: string;
-      zoom: number;
-      contentScale: number;
-      boardOpacity: number;
-      hideDueDate: boolean;
-      quickExportPath: string;
-    };
-    Subjects: { items: Subject[] };
-    Templates: Templates;
-    Tags: { items: HomeworkTag[] };
-  };
-};
-type DataFile = "Settings.json" | "Homework.json";
+import { createBoardPngBlob } from "./board-image";
+import { isHomeworkExpired, localDateKey, removeExpiredHomeworkPastRetention, todayPlusOne } from "./homework-domain";
+import { normalizeKeypadFields, normalizeSettings, defaultSettings, DEFAULT_TAG_COLOR, DEFAULT_THEME_PALETTE, THEME_PALETTES, getTagTextColor } from "./settings-model";
+import { renderOnboardingView } from "./onboarding-view";
+import { renderSettingsView, renderSubjectDialog } from "./settings-view";
+import { sanitizeRichHtml } from "./rich-text";
+import { compareVersions, getLatestReleaseVersion } from "./update-service";
+import { htmlEscape, icon } from "./ui";
+import type { DataFile, HomeworkItem, Settings, SettingsPage } from "./types";
 
 const SETTINGS_KEY = "homework-attention-settings";
 const HOMEWORK_KEY = "homework-attention-homework";
 const WECHAT_FILE_TRANSFER_URL = "https://filehelper.weixin.qq.com/";
-const DEFAULT_TAG_COLOR = "#2196F3";
-const DEFAULT_TAGS: HomeworkTag[] = [
-  { Id: "built-in-not-submit", Name: "不交", Color: DEFAULT_TAG_COLOR },
-  { Id: "built-in-noon-homework", Name: "中午作业", Color: DEFAULT_TAG_COLOR },
-];
-const DEFAULT_KEYPAD_FIELDS = ["课", "例", "变", "T", "P"];
-const DEFAULT_SUBJECT_NAMES = [
-  "语文",
-  "数学",
-  "英语",
-  "物理",
-  "化学",
-  "政治",
-  "历史",
-  "地理",
-  "生物",
-  "其他",
-];
-const defaultSettings: Settings = {
-  Pages: {
-    Basic: {
-      alwaysOnBottom: true,
-      windowTitle: "作业",
-      zoom: 100,
-      contentScale: 110,
-      boardOpacity: 100,
-      hideDueDate: false,
-      quickExportPath: "",
-    },
-    Subjects: {
-      items: DEFAULT_SUBJECT_NAMES.map((Name) => ({
-        Id: crypto.randomUUID(),
-        Name,
-      })),
-    },
-    Templates: { Common: [], BySubject: {}, Keypad: [...DEFAULT_KEYPAD_FIELDS] },
-    Tags: { items: structuredClone(DEFAULT_TAGS) },
-  },
-};
 
 let settings = defaultSettings;
 let homework: Record<string, HomeworkItem> = {};
 let locked = true;
 let menuOpen = false;
-let settingsPage: "Basic" | "Subjects" | "Templates" | "Tags" = "Basic";
+let settingsPage: SettingsPage = "Basic";
+let onboardingActive = false;
+let onboardingStep = 0;
+let onboardingLicenseAccepted = false;
 let autostartEnabled = false;
+let currentVersion = "读取中…";
+let latestVersion = "";
+let updateStatusMessage = "尚未检查";
+let updateAvailable = false;
+let checkingUpdates = false;
 let editingSubjectId: string | null = null;
 let editingRecords: HomeworkItem[] = [];
 let editingExpiredOnly = false;
@@ -107,126 +57,8 @@ const root = document.querySelector<HTMLElement>("#app");
 const search = new URLSearchParams(window.location.search);
 const viewMode = search.get("view");
 
-function htmlEscape(value: string): string {
-  return value.replace(/[&<>"']/g, (character) => {
-    const entities: Record<string, string> = {
-      "&": "&amp;",
-      "<": "&lt;",
-      ">": "&gt;",
-      '"': "&quot;",
-      "'": "&#39;",
-    };
-    return entities[character] ?? character;
-  });
-}
-
-function todayPlusOne(): string {
-  const date = new Date();
-  date.setDate(date.getDate() + 1);
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-}
-
-function localDateKey(date = new Date()): string {
-  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
-}
-
-function isHomeworkExpired(item: HomeworkItem): boolean {
-  return /^\d{4}-\d{2}-\d{2}$/.test(item.DueAt) && item.DueAt <= localDateKey();
-}
-
-function removeExpiredHomeworkPastRetention(): boolean {
-  const retentionLimit = new Date();
-  retentionLimit.setDate(retentionLimit.getDate() - 1);
-  const oldestRetainedDate = localDateKey(retentionLimit);
-  const retainedEntries = Object.entries(homework).filter(([, item]) => (
-    !/^\d{4}-\d{2}-\d{2}$/.test(item.DueAt) || item.DueAt >= oldestRetainedDate
-  ));
-  if (retainedEntries.length === Object.keys(homework).length) return false;
-  homework = Object.fromEntries(retainedEntries);
-  return true;
-}
-
 function hasActiveHomework(subjectId: string): boolean {
   return Object.values(homework).some((item) => item.SubjectId === subjectId && !isHomeworkExpired(item));
-}
-
-function normalizeTemplateFields(value: unknown): string[] {
-  if (!Array.isArray(value)) return [];
-  return [...new Set(value
-    .filter((field): field is string => typeof field === "string")
-    .map((field) => field.trim())
-    .filter(Boolean))];
-}
-
-function normalizeKeypadFields(value: unknown): string[] {
-  if (!Array.isArray(value)) return [...DEFAULT_KEYPAD_FIELDS];
-  return [...new Set(value
-    .filter((field): field is string => typeof field === "string")
-    .map((field) => field.trim())
-    .filter((field) => Array.from(field).length === 1))]
-    .slice(0, 5);
-}
-
-function normalizeSettings(input: Partial<Settings> | null): Settings {
-  const basic = input?.Pages?.Basic;
-  const subjectInputs = input?.Pages?.Subjects?.items;
-  const tags = input?.Pages?.Tags?.items;
-  const templates = input?.Pages?.Templates;
-  const zoom = Number(basic?.zoom ?? 100);
-  const contentScale = Number(basic?.contentScale ?? 110);
-  const boardOpacity = Number(basic?.boardOpacity ?? 100);
-  const subjects: Subject[] = Array.isArray(subjectInputs)
-    ? subjectInputs
-      .filter((item) => item?.Id && item?.Name)
-      .map((item) => ({ Id: item.Id, Name: item.Name }))
-    : defaultSettings.Pages.Subjects.items.map((item) => ({ ...item }));
-  const legacyTemplates = new Map<string, string[]>();
-  if (Array.isArray(subjectInputs)) {
-    for (const item of subjectInputs) {
-      if (!item?.Id) continue;
-      const fields = normalizeTemplateFields((item as Subject & { QuickFields?: unknown }).QuickFields);
-      if (fields.length) legacyTemplates.set(item.Id, fields);
-    }
-  }
-  const configuredBySubject = templates?.BySubject && typeof templates.BySubject === "object"
-    ? templates.BySubject as Record<string, unknown>
-    : {};
-  const bySubject: Record<string, string[]> = {};
-  for (const subject of subjects) {
-    bySubject[subject.Id] = configuredBySubject[subject.Id] !== undefined
-      ? normalizeTemplateFields(configuredBySubject[subject.Id])
-      : legacyTemplates.get(subject.Id) ?? [];
-  }
-  return {
-    Pages: {
-      Basic: {
-        alwaysOnBottom: true,
-        windowTitle: basic?.windowTitle || "作业",
-        zoom: Number.isFinite(zoom) ? Math.min(150, Math.max(70, zoom)) : 100,
-        contentScale: Number.isFinite(contentScale) ? Math.min(150, Math.max(80, contentScale)) : 110,
-        boardOpacity: Number.isFinite(boardOpacity) ? Math.min(100, Math.max(0, boardOpacity)) : 100,
-        hideDueDate: basic?.hideDueDate === true,
-        quickExportPath: basic?.quickExportPath ?? "",
-      },
-      Subjects: { items: subjects },
-      Templates: {
-        Common: normalizeTemplateFields(templates?.Common),
-        BySubject: bySubject,
-        Keypad: normalizeKeypadFields(templates?.Keypad),
-      },
-      Tags: {
-        items: Array.isArray(tags)
-          ? tags
-            .filter((tag) => tag.Id && tag.Name)
-            .map((tag) => ({
-              Id: tag.Id,
-              Name: tag.Name.trim(),
-              Color: /^#[0-9a-f]{6}$/i.test(tag.Color) ? tag.Color : DEFAULT_TAG_COLOR,
-            }))
-          : structuredClone(DEFAULT_TAGS),
-      },
-    },
-  };
 }
 
 async function readFile<T>(name: DataFile, browserKey: string): Promise<T | null> {
@@ -250,6 +82,19 @@ async function writeFile(name: DataFile, browserKey: string, data: unknown): Pro
 async function saveSettings(): Promise<void> {
   await writeFile("Settings.json", SETTINGS_KEY, settings);
   await notifyDataChanged("settings-changed");
+}
+
+function applyTheme(): void {
+  const palette = THEME_PALETTES.find((item) => (
+    item.top === settings.Pages.Basic.themeTop && item.bottom === settings.Pages.Basic.themeBottom
+  )) ?? DEFAULT_THEME_PALETTE;
+  document.documentElement.style.setProperty("--accent", palette.top);
+  document.documentElement.style.setProperty("--theme-bottom", palette.bottom);
+  const bottomRgb = [1, 3, 5]
+    .map((index) => Number.parseInt(palette.bottom.slice(index, index + 2), 16))
+    .join(" ");
+  document.documentElement.style.setProperty("--theme-bottom-rgb", bottomRgb);
+  document.querySelector<HTMLMetaElement>('meta[name="theme-color"]')?.setAttribute("content", palette.top);
 }
 
 async function saveHomework(): Promise<void> {
@@ -323,34 +168,6 @@ function confirmAction(
   });
 }
 
-function icon(name: string): string {
-  const paths: Record<string, string> = {
-    menu: '<path d="M4 6h16M4 12h16M4 18h16"/>',
-    add: '<path d="M12 5v14M5 12h14"/>',
-    lock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/>',
-    unlock: '<rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 7-2"/>',
-    image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9" r="1.5"/><path d="m21 15-5-5L5 20"/>',
-    quick: '<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h5"/>',
-    folder: '<path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M3 10h18"/>',
-    undo: '<path d="M9 14 4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-2"/>',
-    settings: '<circle cx="12" cy="12" r="3"/><path d="m19.4 15 1.1 1.9-2 2-1.9-1.1a7 7 0 0 1-2 .8L14 21h-4l-.6-2.4a7 7 0 0 1-2-.8L5.5 19l-2-2L4.6 15a7 7 0 0 1-.8-2L1.5 12v-1l2.3-.6a7 7 0 0 1 .8-2L3.5 6.5l2-2L7.4 5.6a7 7 0 0 1 2-.8L10 2.5h4l.6 2.3a7 7 0 0 1 2 .8l1.9-1.1 2 2L19.4 8.4a7 7 0 0 1 .8 2l2.3.6v1l-2.3.6a7 7 0 0 1-.8 2Z"/>',
-    trash: '<path d="M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m4 4v6m6-6v6"/>',
-    edit: '<path d="m15 5 4 4M4 20l4-.8L19 8a2.8 2.8 0 0 0-4-4L4 15z"/>',
-    close: '<path d="m18 6-12 12M6 6l12 12"/>',
-    maximize: '<rect x="5" y="5" width="14" height="14" rx="1.5"/>',
-    restore: '<rect x="8" y="3" width="13" height="13" rx="1.5"/><path d="M8 8H4.5A1.5 1.5 0 0 0 3 9.5v10A1.5 1.5 0 0 0 4.5 21h10a1.5 1.5 0 0 0 1.5-1.5V16"/>',
-    bold: '<path d="M7 5h6a4 4 0 0 1 0 8H7zm0 8h7a4 4 0 0 1 0 8H7z"/>',
-    italic: '<path d="M14 4h6M4 20h6M15 4 9 20"/>',
-    underline: '<path d="M6 4v7a6 6 0 0 0 12 0V4M4 21h16"/>',
-    palette: '<circle cx="12" cy="12" r="10"/><path d="M8 14a2 2 0 1 0 0 4h1v-4zm8-7h.01M7 9h.01M11 5h.01"/>',
-    chevron: '<path d="m9 18 6-6-6-6"/>',
-    clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
-    keyboard: '<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6"/>',
-    pin: '<path d="m16 3 5 5-4 1-4 4 1 5-2 2-4-6-5-1 2-2 5 1 4-4z"/>',
-  };
-  return `<svg viewBox="0 0 24 24" aria-hidden="true">${paths[name] ?? ""}</svg>`;
-}
-
 function renderBoard(): void {
   if (!root) return;
   const basic = settings.Pages.Basic;
@@ -384,15 +201,15 @@ function renderBoard(): void {
       <header class="titlebar">
         <div class="app-title" data-drag-handle>${htmlEscape(basic.windowTitle)}</div>
         <div class="titlebar-actions">
-          <button class="icon-button ${menuOpen ? "active" : ""}" data-action="menu" aria-label="更多选项" title="更多选项">${icon("menu")}</button>
+          <button class="icon-button ${menuOpen ? "active" : ""}" data-action="menu" aria-label="更多选项" title="更多选项" ${locked ? "" : "disabled"}>${icon("menu")}</button>
           <button class="icon-button" data-action="undo" aria-label="撤销" title="撤销" ${undoSnapshot && locked ? "" : "disabled"}>${icon("undo")}</button>
           <button class="icon-button ${!locked ? "active" : ""}" data-action="lock" aria-label="${locked ? "解锁窗口" : "锁定窗口"}" title="${locked ? "点击解锁并移动窗口" : "点击锁定窗口"}">
             <span class="lock-track"><span class="lock-thumb">${icon(locked ? "lock" : "unlock")}</span></span>
           </button>
           <span class="toolbar-divider"></span>
-          <button class="icon-button" data-action="export" aria-label="发送作业图片" title="发送作业图片">${icon("image")}</button>
-          <button class="icon-button" data-action="maximize" aria-label="${windowMaximized ? "还原窗口大小" : "最大化窗口"}" title="${windowMaximized ? "还原窗口大小" : "最大化窗口"}">${icon(windowMaximized ? "restore" : "maximize")}</button>
-          <button class="icon-button minimize-button" data-action="minimize" aria-label="隐藏到系统托盘" title="隐藏到系统托盘"><span></span></button>
+          <button class="icon-button" data-action="export" aria-label="发送作业图片" title="发送作业图片" ${locked ? "" : "disabled"}>${icon("image")}</button>
+          <button class="icon-button" data-action="maximize" aria-label="${windowMaximized ? "还原窗口大小" : "最大化窗口"}" title="${windowMaximized ? "还原窗口大小" : "最大化窗口"}" ${locked ? "" : "disabled"}>${icon(windowMaximized ? "restore" : "maximize")}</button>
+          <button class="icon-button minimize-button" data-action="minimize" aria-label="隐藏到系统托盘" title="隐藏到系统托盘" ${locked ? "" : "disabled"}><span></span></button>
         </div>
         ${menuOpen ? renderMenu() : ""}
       </header>
@@ -403,7 +220,6 @@ function renderBoard(): void {
         </div>
         ${!locked ? `<div class="unlock-guide">
           <div class="unlock-guide-card">
-            <div class="guide-window-illustration"><div class="guide-window-frame"><span></span></div><i></i><b></b></div>
             <p>窗口已解锁</p>
             <span>拖动标题栏移动窗口，拖动边缘调整大小。</span>
             <small>作业内容编辑已暂停，点击右上角锁定按钮继续编辑。</small>
@@ -418,7 +234,7 @@ function renderBoard(): void {
       <div id="toast" class="toast" role="status" aria-live="polite"></div>
       ${renderEditor()}
       ${renderSubjectPicker()}
-      ${renderSubjectDialog()}
+      ${renderSubjectDialog(settings, subjectDialogOpen)}
     </main>`;
   attachBoardEvents();
   applyWindowSettings().catch((error: unknown) => showToast(`窗口设置失败：${String(error)}`));
@@ -429,7 +245,7 @@ function renderMenu(): string {
     <div class="menu-panel" role="menu">
       <div class="menu-heading">${icon("settings")}<span>更多选项</span></div>
       <div class="menu-setting-row"><span>界面缩放</span><span class="menu-stepper"><button data-action="zoom-out" aria-label="缩小">−</button><span>${settings.Pages.Basic.zoom}%</span><button data-action="zoom-in" aria-label="放大">＋</button></span></div>
-      <div class="menu-setting-row"><span>主界面透明度</span><span class="menu-stepper"><button data-action="opacity-down" aria-label="降低透明度">−</button><span>${settings.Pages.Basic.boardOpacity}%</span><button data-action="opacity-up" aria-label="提高透明度">＋</button></span></div>
+      <div class="menu-setting-row"><span>背景不透明度</span><span class="menu-stepper"><button data-action="opacity-down" aria-label="降低不透明度">−</button><span>${settings.Pages.Basic.boardOpacity}%</span><button data-action="opacity-up" aria-label="提高不透明度">＋</button></span></div>
       <div class="menu-separator"></div>
       <button class="menu-item" data-action="clear" ${Object.keys(homework).length === 0 || !locked ? "disabled" : ""}>${icon("trash")}<span>一键清除作业</span></button>
       <button class="menu-item" data-action="settings" ${!locked ? "disabled" : ""}>${icon("settings")}<span>设置</span></button>
@@ -617,147 +433,90 @@ function renderSelectedTagBadges(selectedTagIds: string[]): string {
   return badges ? `<span class="subject-preview-tags">${badges}</span>` : "";
 }
 
-function getTagTextColor(hex: string): string {
-  const red = Number.parseInt(hex.slice(1, 3), 16);
-  const green = Number.parseInt(hex.slice(3, 5), 16);
-  const blue = Number.parseInt(hex.slice(5, 7), 16);
-  const luminance = (0.299 * red + 0.587 * green + 0.114 * blue) / 255;
-  return luminance > 0.68 ? "#1f2d3d" : "#ffffff";
-}
-
-function renderSubjectDialog(): string {
-  if (subjectDialogOpen === undefined) return "";
-  const subject = settings.Pages.Subjects.items.find((item) => item.Id === subjectDialogOpen);
-  return `
-    <div class="modal-backdrop subject-modal-backdrop">
-      <section class="subject-dialog" role="dialog" aria-modal="true" aria-labelledby="subject-dialog-title">
-        <h2 id="subject-dialog-title">${subject ? "编辑科目" : "添加科目"}</h2>
-        <label class="field-label" for="subject-name">科目名称</label>
-        <input id="subject-name" class="text-field" maxlength="32" value="${htmlEscape(subject?.Name ?? "")}" placeholder="例如：数学">
-        <footer class="dialog-footer"><button class="text-button" data-action="cancel-subject">取消</button><button class="primary-button" data-action="save-subject">保存</button></footer>
-      </section>
-    </div>`;
-}
-
 let subjectDialogOpen: string | null | undefined;
 
 function renderSettings(): void {
   if (!root) return;
-  const subjectPage = settingsPage === "Subjects";
-  const templatePage = settingsPage === "Templates";
-  const tagPage = settingsPage === "Tags";
-  const nativePopup = isTauri() && viewMode === "settings";
-  const content = subjectPage
-    ? renderSubjectsPage()
-    : templatePage
-      ? renderTemplatesPage()
-      : tagPage
-        ? renderTagsPage()
-        : renderBasicPage();
-  root.innerHTML = `
-    <main class="settings-shell">
-      ${nativePopup ? "" : `<header class="settings-titlebar"><span class="settings-app-icon">${icon("settings")}</span><span>应用设置</span><span class="settings-window-caption">作业板设置</span><button class="icon-button settings-close" data-action="settings-close" aria-label="关闭设置">${icon("close")}</button></header>`}
-      <header class="settings-banner"><h1>应用设置</h1><span>作业板</span></header>
-      <div class="settings-layout">
-        <nav class="settings-nav" aria-label="设置页面">
-          <button class="settings-nav-item ${settingsPage === "Basic" ? "selected" : ""}" data-page="Basic">基本</button>
-          <button class="settings-nav-item ${subjectPage ? "selected" : ""}" data-page="Subjects">科目</button>
-          <button class="settings-nav-item ${templatePage ? "selected" : ""}" data-page="Templates">模板</button>
-          <button class="settings-nav-item ${tagPage ? "selected" : ""}" data-page="Tags">标签</button>
-        </nav>
-        <section class="settings-content">${content}</section>
-      </div>
-      ${renderSubjectDialog()}
-      <div id="toast" class="toast settings-toast" role="status" aria-live="polite"></div>
-    </main>`;
+  const isDesktop = isTauri();
+  const model = {
+    settings,
+    page: settingsPage,
+    isDesktop,
+    nativePopup: isDesktop && viewMode === "settings",
+    autostartEnabled,
+    currentVersion,
+    checkingUpdates,
+    updateAvailable,
+    updateStatusMessage,
+    subjectDialogOpen,
+  };
+  if (onboardingActive) {
+    renderOnboardingView(root, {
+      ...model,
+      step: onboardingStep,
+      licenseAccepted: onboardingLicenseAccepted,
+    });
+  } else {
+    renderSettingsView(root, model);
+  }
   attachSettingsEvents();
 }
 
-function renderBasicPage(): string {
-  const basic = settings.Pages.Basic;
-  return `
-    <div class="settings-section-heading">${icon("settings")}<h2>基本</h2></div>
-    <div class="settings-card toggle-card"><span class="setting-icon">${icon("pin")}</span><div class="setting-copy"><strong>窗口置底</strong><span>作业板固定在桌面底层，不会遮挡其他窗口。</span></div><span class="setting-fixed-value">始终开启</span></div>
-    <div class="settings-card toggle-card"><span class="setting-icon">${icon("quick")}</span><div class="setting-copy"><strong>开机自启</strong><span>登录系统后自动启动作业板。</span></div><button class="toggle-switch ${autostartEnabled ? "on" : ""}" type="button" role="switch" aria-checked="${autostartEnabled}" aria-label="开机自启" data-action="toggle-autostart" ${isTauri() ? "" : "disabled"}><span></span></button></div>
-    <div class="settings-card toggle-card"><span class="setting-icon">${icon("clock")}</span><div class="setting-copy"><strong>隐藏过期时间</strong><span>开启后，作业板主界面的科目卡片不再显示过期时间。</span></div><button class="toggle-switch ${basic.hideDueDate ? "on" : ""}" type="button" role="switch" aria-checked="${basic.hideDueDate}" aria-label="隐藏过期时间" data-action="toggle-hide-due"><span></span></button></div>
-    <label class="settings-card input-card"><span class="setting-icon">${icon("image")}</span><span class="setting-copy"><strong>窗口标题</strong><span>在作业板窗口上显示的标题。</span></span><input class="settings-inline-input" data-setting="windowTitle" maxlength="24" value="${htmlEscape(basic.windowTitle)}" aria-label="窗口标题"></label>
-    <label class="settings-card input-card export-path-card"><span class="setting-icon">${icon("quick")}</span><span class="setting-copy"><strong>快捷导出图片路径</strong><span>选择图片保存目录；留空时使用系统图片目录。</span></span><input class="settings-inline-input path-input" data-setting="quickExportPath" value="${htmlEscape(basic.quickExportPath)}" placeholder="留空则保存到图片文件夹" aria-label="快捷导出图片路径"></label>
-    <div class="settings-section-heading secondary-heading">${icon("pin")}<h2>窗口行为</h2></div>
-    <div class="settings-note-card">窗口锁定时可以编辑作业；解锁后可拖动窗口，编辑功能会暂时停用。</div>`;
+async function completeOnboarding(): Promise<void> {
+  settings.Pages.Basic.onboardingCompleted = true;
+  try {
+    await saveSettings();
+    onboardingActive = false;
+    renderBoard();
+  } catch (error) {
+    settings.Pages.Basic.onboardingCompleted = false;
+    renderSettings();
+    showToast(`保存设置失败：${String(error)}`);
+  }
 }
 
-function renderSubjectsPage(): string {
-  const items = settings.Pages.Subjects.items;
-  return `
-    <div class="subjects-heading"><div><span class="page-eyebrow">HOMEWORK ORGANIZATION</span><h2>科目</h2><p>管理作业板中显示的科目。</p></div><button class="add-subject-button" data-action="add-subject">${icon("add")}<span>添加科目</span></button></div>
-    <div class="subject-settings-list">
-      ${items.length ? items.map((item) => `<section class="subject-setting-card">
-        <header class="subject-setting-row"><span class="subject-color-dot"></span><span class="subject-setting-name">${htmlEscape(item.Name)}</span><button class="row-icon-button" data-action="edit-subject" data-id="${item.Id}" aria-label="编辑${htmlEscape(item.Name)}">${icon("edit")}</button><button class="row-icon-button delete-button" data-action="delete-subject" data-id="${item.Id}" aria-label="删除${htmlEscape(item.Name)}">${icon("trash")}</button></header>
-      </section>`).join("") : `<div class="subjects-empty"><strong>还没有添加科目</strong><span>添加科目后即可开始布置作业。</span></div>`}
-    </div>`;
-}
-
-function renderTemplateFields(list: string[], scope: "common" | "subject", subjectId = ""): string {
-  const emptyText = scope === "common" ? "还没有通用作业模板" : "还没有专用作业模板";
-  return `
-    <div class="subject-quick-field-list">${list.length
-      ? list.map((field, index) => `<div class="subject-quick-field-item"><span>${htmlEscape(field)}</span><button class="row-icon-button delete-button" data-action="delete-template" data-scope="${scope}"${subjectId ? ` data-id="${subjectId}"` : ""} data-index="${index}" aria-label="删除模板${htmlEscape(field)}">${icon("trash")}</button></div>`).join("")
-      : `<span class="quick-field-empty">${emptyText}</span>`}</div>`;
-}
-
-function renderTemplatesPage(): string {
-  const subjects = settings.Pages.Subjects.items;
-  const templates = settings.Pages.Templates;
-  return `
-    <div class="subjects-heading"><div><span class="page-eyebrow">HOMEWORK TEMPLATES</span><h2>模板</h2><p>布置作业时点按模板即可填入内容。专用模板会显示在通用模板前面。</p></div></div>
-    <section class="template-section">
-      <div class="template-section-heading"><h3>通用作业模板</h3><p>无论选择哪个科目，都会显示这些模板。</p></div>
-      <div class="subject-setting-card template-card">
-        <div class="subject-quick-field-editor">
-          <form class="quick-field-add" data-template-form="common"><input class="quick-field-input" maxlength="32" placeholder="添加通用作业模板" aria-label="添加通用作业模板"><button class="quick-field-add-button" type="submit" aria-label="添加通用作业模板">${icon("add")}</button></form>
-          ${renderTemplateFields(templates.Common, "common")}
-        </div>
-      </div>
-    </section>
-    <section class="template-section">
-      <label class="settings-card input-card keypad-fields-setting">
-        <span class="setting-icon">${icon("quick")}</span>
-        <span class="setting-copy"><strong>数字小键盘快捷文本</strong><span>依次输入最多 5 个单字，例如：课例变TP。</span></span>
-        <input class="settings-inline-input" data-setting="keypadFields" maxlength="10" value="${htmlEscape(templates.Keypad.join(""))}" aria-label="数字小键盘快捷文本">
-      </label>
-    </section>
-    <section class="template-section">
-      <div class="template-section-heading"><h3>专用作业模板</h3><p>为每一科单独设置，只会在布置对应科目的作业时显示。</p></div>
-      ${subjects.length ? `<div class="subject-settings-list">
-        ${subjects.map((subject) => `<section class="subject-setting-card">
-          <header class="subject-setting-row"><span class="subject-color-dot"></span><span class="subject-setting-name">${htmlEscape(subject.Name)}</span></header>
-          <div class="subject-quick-field-editor">
-            <form class="quick-field-add" data-template-form="subject" data-subject-id="${subject.Id}"><input class="quick-field-input" maxlength="32" placeholder="为${htmlEscape(subject.Name)}添加专用模板" aria-label="为${htmlEscape(subject.Name)}添加专用作业模板"><button class="quick-field-add-button" type="submit" aria-label="为${htmlEscape(subject.Name)}添加专用作业模板">${icon("add")}</button></form>
-            ${renderTemplateFields(templates.BySubject[subject.Id] ?? [], "subject", subject.Id)}
-          </div>
-        </section>`).join("")}
-      </div>` : `<div class="subjects-empty"><strong>还没有添加科目</strong><span>请先在“科目”页面添加科目，再为它们设置专用模板。</span></div>`}
-    </section>`;
-}
-
-function renderTagsPage(): string {
-  return `
-    <div class="subjects-heading"><div><span class="page-eyebrow">HOMEWORK LABELS</span><h2>标签</h2><p>自定义作业标签的名称和颜色，标签会显示在每条作业下方。</p></div></div>
-    <form class="tag-add-form" id="tag-add-form">
-      <input class="tag-name-input" name="name" maxlength="24" placeholder="添加标签名称" aria-label="标签名称">
-      <label class="tag-color-picker" title="选择标签颜色"><span>颜色</span><input type="color" name="color" value="${DEFAULT_TAG_COLOR}" aria-label="新标签颜色"></label>
-      <button class="primary-button" type="submit">${icon("add")}<span>添加标签</span></button>
-    </form>
-    <div class="tag-settings-list">
-      ${settings.Pages.Tags.items.length
-        ? settings.Pages.Tags.items.map((tag) => `<div class="tag-setting-row" data-tag-row="${tag.Id}">
-          <span class="tag-preview" style="--tag-color:${tag.Color};--tag-text-color:${getTagTextColor(tag.Color)}">${htmlEscape(tag.Name)}</span>
-            <input class="tag-setting-name" data-tag-name="${tag.Id}" maxlength="24" value="${htmlEscape(tag.Name)}" aria-label="标签名称">
-            <label class="tag-color-picker" title="修改${htmlEscape(tag.Name)}颜色"><span>颜色</span><input type="color" data-tag-color="${tag.Id}" value="${tag.Color}" aria-label="${htmlEscape(tag.Name)}颜色"></label>
-            <button class="row-icon-button delete-button" data-action="delete-tag" data-id="${tag.Id}" aria-label="删除标签${htmlEscape(tag.Name)}">${icon("trash")}</button>
-          </div>`).join("")
-        : `<div class="subjects-empty"><strong>还没有标签</strong><span>添加标签后，可在编辑作业时为每条作业单独标记。</span></div>`}
-    </div>`;
+async function checkForUpdates(notifyIfAvailable: boolean): Promise<void> {
+  if (checkingUpdates) return;
+  checkingUpdates = true;
+  updateAvailable = false;
+  latestVersion = "";
+  updateStatusMessage = "正在检查 GitHub…";
+  if (viewMode === "settings") renderSettings();
+  try {
+    if (currentVersion === "读取中…") {
+      currentVersion = isTauri() ? await getVersion() : "0.1.0";
+    }
+    const version = await getLatestReleaseVersion(settings.Pages.Basic.includePrerelease);
+    if (version === null) {
+      updateStatusMessage = settings.Pages.Basic.includePrerelease
+        ? "GitHub 暂无已发布版本"
+        : "GitHub 暂无正式版";
+      return;
+    }
+    latestVersion = version;
+    updateAvailable = compareVersions(version, currentVersion) > 0;
+    updateStatusMessage = updateAvailable ? `发现新版本 ${latestVersion}` : "当前已是最新版本";
+    if (notifyIfAvailable && updateAvailable) {
+      let permitted = await isPermissionGranted();
+      if (!permitted) permitted = (await requestPermission()) === "granted";
+      if (permitted) {
+        await sendNotification({
+          title: "作业板发现新版本",
+          body: `最新版本 ${latestVersion} 已发布，可前往设置查看并下载更新。`,
+        });
+      } else {
+        throw new Error("系统通知权限未授予");
+      }
+    }
+  } catch (error) {
+    updateStatusMessage = updateAvailable && notifyIfAvailable
+      ? `发现新版本 ${latestVersion}，但系统通知失败：${String(error)}`
+      : `检查失败：${String(error)}`;
+    throw error;
+  } finally {
+    checkingUpdates = false;
+    if (viewMode === "settings") renderSettings();
+  }
 }
 
 async function handleBoardAction(action: string, subjectId?: string): Promise<void> {
@@ -768,6 +527,7 @@ async function handleBoardAction(action: string, subjectId?: string): Promise<vo
       break;
     case "lock":
       locked = !locked;
+      if (!locked) menuOpen = false;
       renderBoard();
       break;
     case "toggle-expired":
@@ -1001,25 +761,6 @@ function getEditorLines(): Array<{ ContentHtml: string; Tags: string[] }> {
   }).filter(({ ContentHtml, Tags }) => (
     ContentHtml.replace(/<br\s*\/?>/gi, "").trim() !== "" || Tags.length > 0
   ));
-}
-
-function sanitizeRichHtml(html: string): string {
-  const parsed = new DOMParser().parseFromString(html, "text/html");
-  const allowed = new Set(["B", "STRONG", "I", "EM", "U", "SPAN", "FONT", "BR"]);
-  const clean = (node: Node): string => {
-    if (node.nodeType === Node.TEXT_NODE) return htmlEscape(node.textContent ?? "");
-    if (!(node instanceof HTMLElement)) return "";
-    const children = Array.from(node.childNodes).map(clean).join("");
-    if (!allowed.has(node.tagName)) return children;
-    if (node.tagName === "SPAN" || node.tagName === "FONT") {
-      const color = node.tagName === "FONT" ? node.getAttribute("color") ?? "" : node.style.color;
-      return /^#[0-9a-f]{3,8}$/i.test(color) || /^rgb\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*\)$/.test(color)
-        ? `<span style="color:${color}">${children}</span>`
-        : children;
-    }
-    return node.tagName === "BR" ? "<br>" : `<${node.tagName.toLowerCase()}>${children}</${node.tagName.toLowerCase()}>`;
-  };
-  return Array.from(parsed.body.childNodes).map(clean).join("").trim();
 }
 
 async function saveEditor(): Promise<void> {
@@ -1405,15 +1146,25 @@ function attachSettingsEvents(): void {
   root?.querySelectorAll<HTMLButtonElement>("[data-page]").forEach((button) => {
     button.addEventListener("click", () => {
       const page = button.dataset.page;
-      settingsPage = page === "Subjects" || page === "Templates" || page === "Tags" ? page : "Basic";
+      settingsPage = page === "Appearance" || page === "Subjects" || page === "Templates" || page === "Tags" || page === "Updates" || page === "About" ? page : "Basic";
       renderSettings();
     });
   });
   root?.querySelectorAll<HTMLElement>("[data-action]").forEach((button) => {
     button.addEventListener("click", (event) => {
       event.stopPropagation();
+      if (button instanceof HTMLAnchorElement) event.preventDefault();
       const action = button.dataset.action;
-      if (action === "settings-close") {
+      if (action === "onboarding-previous") {
+        onboardingStep = Math.max(0, onboardingStep - 1);
+        renderSettings();
+      } else if (action === "onboarding-next") {
+        if (onboardingStep === 0 && !onboardingLicenseAccepted) return;
+        onboardingStep = Math.min(5, onboardingStep + 1);
+        renderSettings();
+      } else if (action === "onboarding-finish") {
+        void completeOnboarding();
+      } else if (action === "settings-close") {
         if (viewMode === "settings") {
           void closeCurrentWindow().catch((error: unknown) => showToast(`关闭设置窗口失败：${String(error)}`));
         } else {
@@ -1423,6 +1174,32 @@ function attachSettingsEvents(): void {
         void toggleAutostart();
       } else if (action === "toggle-hide-due") {
         void toggleHideDueDate();
+      } else if (action === "toggle-auto-update") {
+        void toggleAutoCheckUpdates();
+      } else if (action === "toggle-prerelease") {
+        void togglePrereleaseUpdates();
+      } else if (action === "select-theme") {
+        void selectTheme(button.dataset.themeColor ?? "");
+      } else if (action === "check-updates") {
+        void checkForUpdates(false).catch((error: unknown) => showToast(`检查更新失败：${String(error)}`));
+      } else if (action === "open-release") {
+        void openUrl("https://github.com/Mike-Luo-Leap/HomeworkAttention/releases")
+          .catch((error: unknown) => showToast(`打开更新页面失败：${String(error)}`));
+      } else if (action === "open-github") {
+        if (isTauri()) {
+          void openUrl("https://github.com/Mike-Luo-Leap/HomeworkAttention")
+            .catch((error: unknown) => showToast(`打开 GitHub 页面失败：${String(error)}`));
+        } else {
+          window.open("https://github.com/Mike-Luo-Leap/HomeworkAttention", "_blank", "noopener,noreferrer");
+        }
+      } else if (action === "open-license") {
+        const licenseUrl = "https://github.com/Mike-Luo-Leap/HomeworkAttention/blob/main/LICENSE";
+        if (isTauri()) {
+          void openUrl(licenseUrl)
+            .catch((error: unknown) => showToast(`打开 GNU GPLv3 协议失败：${String(error)}`));
+        } else {
+          window.open(licenseUrl, "_blank", "noopener,noreferrer");
+        }
       } else if (action === "add-subject") {
         subjectDialogOpen = null;
         renderSettings();
@@ -1480,6 +1257,35 @@ function attachSettingsEvents(): void {
       });
     }
   });
+  root?.querySelector<HTMLInputElement>("[data-onboarding-license]")?.addEventListener("change", (event) => {
+    onboardingLicenseAccepted = (event.currentTarget as HTMLInputElement).checked;
+    renderSettings();
+  });
+}
+
+async function selectTheme(color: string): Promise<void> {
+  const palette = THEME_PALETTES.find((item) => item.top === color);
+  if (!palette) {
+    showToast("无法应用所选配色");
+    return;
+  }
+  const previous = {
+    top: settings.Pages.Basic.themeTop,
+    bottom: settings.Pages.Basic.themeBottom,
+  };
+  settings.Pages.Basic.themeTop = palette.top;
+  settings.Pages.Basic.themeBottom = palette.bottom;
+  applyTheme();
+  renderSettings();
+  try {
+    await saveSettings();
+  } catch (error) {
+    settings.Pages.Basic.themeTop = previous.top;
+    settings.Pages.Basic.themeBottom = previous.bottom;
+    applyTheme();
+    renderSettings();
+    showToast(`保存设置失败：${String(error)}`);
+  }
 }
 
 async function toggleAutostart(): Promise<void> {
@@ -1502,6 +1308,35 @@ async function toggleHideDueDate(): Promise<void> {
     renderSettings();
   } catch (error) {
     settings.Pages.Basic.hideDueDate = previous;
+    renderSettings();
+    showToast(`保存设置失败：${String(error)}`);
+  }
+}
+
+async function toggleAutoCheckUpdates(): Promise<void> {
+  const previous = settings.Pages.Basic.autoCheckUpdates;
+  settings.Pages.Basic.autoCheckUpdates = !previous;
+  try {
+    await saveSettings();
+    renderSettings();
+  } catch (error) {
+    settings.Pages.Basic.autoCheckUpdates = previous;
+    renderSettings();
+    showToast(`保存设置失败：${String(error)}`);
+  }
+}
+
+async function togglePrereleaseUpdates(): Promise<void> {
+  const previous = settings.Pages.Basic.includePrerelease;
+  settings.Pages.Basic.includePrerelease = !previous;
+  try {
+    await saveSettings();
+    updateAvailable = false;
+    latestVersion = "";
+    updateStatusMessage = "尚未检查";
+    renderSettings();
+  } catch (error) {
+    settings.Pages.Basic.includePrerelease = previous;
     renderSettings();
     showToast(`保存设置失败：${String(error)}`);
   }
@@ -1829,318 +1664,6 @@ async function toggleMaximizeWindow(): Promise<void> {
   }
 }
 
-function serializeBoardSvg(): string {
-  const width = 720;
-  const contentScale = settings.Pages.Basic.contentScale / 100;
-  const padding = 16;
-  const cardWidth = 280;
-  const cardGap = 12;
-  const cardInnerWidth = cardWidth - 30;
-  const fontFamily = "Segoe UI, Noto Sans SC, Microsoft YaHei, sans-serif";
-  const textCanvas = document.createElement("canvas");
-  const measureContext = textCanvas.getContext("2d");
-  if (!measureContext) throw new Error("当前环境不支持图片导出");
-
-  type TextStyle = { bold: boolean; italic: boolean; underline: boolean; color: string };
-  type TextRun = { text: string; style: TextStyle };
-  type TextLine = TextRun[];
-  const defaultTextStyle: TextStyle = {
-    bold: false,
-    italic: false,
-    underline: false,
-    color: "#000000",
-  };
-  const fontFor = (style: TextStyle, size: number): string => (
-    `${style.italic ? "italic " : ""}${style.bold ? "700" : "400"} ${size}px ${fontFamily}`
-  );
-  const measureText = (text: string, style: TextStyle, size: number): number => {
-    measureContext.font = fontFor(style, size);
-    return measureContext.measureText(text).width;
-  };
-  const getTextLines = (html: string, maxWidth: number, size: number): TextLine[] => {
-    const parsed = new DOMParser().parseFromString(sanitizeRichHtml(html), "text/html");
-    const tokens: Array<TextRun | null> = [];
-    const collect = (node: Node, style: TextStyle): void => {
-      if (node.nodeType === Node.TEXT_NODE) {
-        const text = (node.textContent ?? "").replace(/\s+/g, " ");
-        if (text) tokens.push({ text, style });
-        return;
-      }
-      if (!(node instanceof HTMLElement)) return;
-      if (node.tagName === "BR") {
-        tokens.push(null);
-        return;
-      }
-      const nextStyle = { ...style };
-      if (node.tagName === "B" || node.tagName === "STRONG") nextStyle.bold = true;
-      if (node.tagName === "I" || node.tagName === "EM") nextStyle.italic = true;
-      if (node.tagName === "U") nextStyle.underline = true;
-      if (node.tagName === "SPAN" && node.style.color) nextStyle.color = node.style.color;
-      Array.from(node.childNodes).forEach((child) => collect(child, nextStyle));
-    };
-    Array.from(parsed.body.childNodes).forEach((node) => collect(node, defaultTextStyle));
-
-    const lines: TextLine[] = [];
-    let line: TextLine = [];
-    let lineWidth = 0;
-    const addCharacter = (character: string, style: TextStyle): void => {
-      if (!lineWidth && character === " ") return;
-      const characterWidth = measureText(character, style, size);
-      if (lineWidth + characterWidth > maxWidth && line.length) {
-        if (/[，。！？；：、）》】」』,.!?;:)\]}]/.test(character) && line.length) {
-          const previous = line[line.length - 1];
-          const previousCharacters = Array.from(previous.text);
-          const movedCharacter = previousCharacters.pop();
-          if (movedCharacter) {
-            previous.text = previousCharacters.join("");
-            if (!previous.text) line.pop();
-            lineWidth -= measureText(movedCharacter, previous.style, size);
-            lines.push(line);
-            line = [{ text: movedCharacter, style: previous.style }];
-            lineWidth = measureText(movedCharacter, previous.style, size);
-          } else {
-            lines.push(line);
-            line = [];
-            lineWidth = 0;
-          }
-        } else {
-          lines.push(line);
-          line = [];
-          lineWidth = 0;
-        }
-        if (character === " ") return;
-      }
-      const previous = line[line.length - 1];
-      if (previous
-        && previous.style.bold === style.bold
-        && previous.style.italic === style.italic
-        && previous.style.underline === style.underline
-        && previous.style.color === style.color) {
-        previous.text += character;
-      } else {
-        line.push({ text: character, style });
-      }
-      lineWidth += characterWidth;
-    };
-    for (const token of tokens) {
-      if (token === null) {
-        lines.push(line);
-        line = [];
-        lineWidth = 0;
-        continue;
-      }
-      for (const character of Array.from(token.text)) addCharacter(character, token.style);
-    }
-    if (line.length || !lines.length || tokens[tokens.length - 1] === null) lines.push(line);
-    return lines;
-  };
-  const renderTextLines = (
-    lines: TextLine[],
-    x: number,
-    top: number,
-    size: number,
-    lineHeight: number,
-  ): string => lines.map((line, lineIndex) => {
-    let textX = x;
-    const baseline = top + lineIndex * lineHeight + size;
-    return line.map((run) => {
-      const runWidth = measureText(run.text, run.style, size);
-      const markup = `<text x="${textX}" y="${baseline}" font-family="${fontFamily}" font-size="${size}" font-weight="${run.style.bold ? 700 : 400}" font-style="${run.style.italic ? "italic" : "normal"}" text-decoration="${run.style.underline ? "underline" : "none"}" fill="${htmlEscape(run.style.color)}" xml:space="preserve">${htmlEscape(run.text)}</text>`;
-      textX += runWidth;
-      return markup;
-    }).join("");
-  }).join("");
-  const truncateText = (text: string, maxWidth: number, style: TextStyle, size: number): string => {
-    if (measureText(text, style, size) <= maxWidth) return text;
-    let shortened = "";
-    for (const character of Array.from(text)) {
-      if (measureText(`${shortened}${character}…`, style, size) > maxWidth) break;
-      shortened += character;
-    }
-    return `${shortened}…`;
-  };
-  const blendWithWhite = (hex: string, amount: number): string => {
-    const channels = [1, 3, 5].map((offset) => Number.parseInt(hex.slice(offset, offset + 2), 16));
-    return `#${channels.map((channel) => (
-      Math.round(channel * amount + 255 * (1 - amount)).toString(16).padStart(2, "0")
-    )).join("")}`;
-  };
-  const validColor = (color: string): string => (
-    /^#[0-9a-f]{6}$/i.test(color) ? color : DEFAULT_TAG_COLOR
-  );
-
-  const boardGroups = settings.Pages.Subjects.items
-    .map((subject) => ({
-      subject,
-      items: Object.values(homework).filter((item) => (
-        item.SubjectId === subject.Id && isHomeworkExpired(item) === viewingExpired
-      )),
-    }))
-    .filter(({ items }) => items.length);
-  const contentFontSize = 18 * contentScale;
-  const contentLineHeight = contentFontSize * 1.5;
-  const countFontSize = 11 * contentScale;
-  const dueFontSize = 11 * contentScale;
-  const tagFontSize = 12 * contentScale;
-  const tagLineHeight = tagFontSize * 1.3;
-  const tagPaddingX = 12 * contentScale;
-  const tagPaddingY = 3 * contentScale;
-  const tagMinHeight = 26 * contentScale;
-  const tagGap = 6 * contentScale;
-  const tagRowGap = 5 * contentScale;
-  const cardMarkup = boardGroups.map(({ subject, items }) => {
-    const itemLayouts = items.map((item) => {
-      const lines = getTextLines(item.ContentHtml, cardInnerWidth - 20, contentFontSize);
-      const tagRows: Array<Array<{ tag: HomeworkTag; width: number; height: number; lines: TextLine[] }>> = [];
-      const tagRowHeights: number[] = [];
-      let tagRow: Array<{ tag: HomeworkTag; width: number; height: number; lines: TextLine[] }> = [];
-      let tagRowWidth = 0;
-      const addTagRow = (): void => {
-        tagRows.push(tagRow);
-        tagRowHeights.push(Math.max(...tagRow.map(({ height }) => height)));
-        tagRow = [];
-        tagRowWidth = 0;
-      };
-      for (const tagId of item.Tags ?? []) {
-        const tag = settings.Pages.Tags.items.find((candidate) => candidate.Id === tagId);
-        if (!tag) continue;
-        const tagWidth = Math.min(cardInnerWidth, measureText(tag.Name, defaultTextStyle, tagFontSize) + tagPaddingX * 2 + 2);
-        const tagLines = getTextLines(htmlEscape(tag.Name), tagWidth - tagPaddingX * 2 - 2, tagFontSize);
-        const tagHeight = Math.max(tagMinHeight, tagLines.length * tagLineHeight + tagPaddingY * 2 + 2);
-        if (tagRow.length && tagRowWidth + tagGap + tagWidth > cardInnerWidth) {
-          addTagRow();
-        }
-        tagRow.push({ tag, width: tagWidth, height: tagHeight, lines: tagLines });
-        tagRowWidth += (tagRow.length > 1 ? tagGap : 0) + tagWidth;
-      }
-      if (tagRow.length) addTagRow();
-      const textHeight = Math.max(1, lines.length) * contentLineHeight;
-      const tagHeight = tagRowHeights.reduce((total, height) => total + height, 0)
-        + Math.max(0, tagRows.length - 1) * tagRowGap
-        + (tagRows.length ? tagRowGap : 0);
-      return {
-        lines,
-        tagRows,
-        tagRowHeights,
-        textHeight,
-        height: textHeight + tagHeight,
-      };
-    });
-    const previewHeight = Math.max(
-      38,
-      itemLayouts.reduce((total, item) => total + item.height, 0) + Math.max(0, itemLayouts.length - 1) * 3,
-    );
-    const headingFontSize = 18 * contentScale;
-    const headingHeight = Math.max(22, headingFontSize * 1.25);
-    const dueLineHeight = dueFontSize * 1.3;
-    const hideDueDate = settings.Pages.Basic.hideDueDate;
-    const height = Math.max(
-      hideDueDate ? 108 : 128,
-      14 + headingHeight + 8 + previewHeight + (hideDueDate ? 12 : 8 + 5 + 1 + dueLineHeight + 12) + 2,
-    );
-    const titleStyle: TextStyle = { ...defaultTextStyle, bold: true, color: "#263746" };
-    const titleMaxWidth = cardWidth - 30 - measureText(`${items.length} 条作业`, defaultTextStyle, countFontSize) - 8 - 16;
-    const title = truncateText(subject.Name, titleMaxWidth, titleStyle, headingFontSize);
-    const count = `${items.length} 条作业`;
-    const previewTop = 14 + headingHeight + 8;
-    let itemTop = previewTop;
-    const itemMarkup = itemLayouts.map(({ lines, tagRows, tagRowHeights, textHeight, height: itemHeight }) => {
-      const textX = 36;
-      let markup = `<text x="17" y="${itemTop + contentFontSize}" font-family="${fontFamily}" font-size="${20 * contentScale}" fill="#000000">·</text>`;
-      markup += renderTextLines(lines, textX, itemTop, contentFontSize, contentLineHeight);
-      let tagTop = itemTop + textHeight + (tagRows.length ? tagRowGap : 0);
-      for (const [rowIndex, row] of tagRows.entries()) {
-        let tagX = 15;
-        for (const { tag, width: tagWidth, height: tagHeight, lines: tagLines } of row) {
-          const color = validColor(tag.Color);
-          const textBlockHeight = tagLines.length * tagLineHeight;
-          const textTop = tagTop + (tagHeight - textBlockHeight) / 2;
-          markup += `<rect x="${tagX}" y="${tagTop}" width="${tagWidth}" height="${tagHeight}" rx="${tagHeight / 2}" fill="${blendWithWhite(color, 0.13)}" stroke="${blendWithWhite(color, 0.52)}"/>`;
-          tagLines.forEach((line, lineIndex) => {
-            const lineWidth = line.reduce((total, run) => total + measureText(run.text, run.style, tagFontSize), 0);
-            const coloredLine = line.map((run) => ({
-              ...run,
-              style: { ...run.style, color },
-            }));
-            markup += renderTextLines(
-              [coloredLine],
-              tagX + (tagWidth - lineWidth) / 2,
-              textTop + lineIndex * tagLineHeight,
-              tagFontSize,
-              tagLineHeight,
-            );
-          });
-          tagX += tagWidth + tagGap;
-        }
-        tagTop += tagRowHeights[rowIndex] + tagRowGap;
-      }
-      itemTop += itemHeight + 3;
-      return markup;
-    }).join("");
-    const dueLineY = height - 12 - dueLineHeight - 5 - 1;
-    const dueBaseline = height - 12 - (dueLineHeight - dueFontSize) / 2;
-    const dueMarkup = hideDueDate
-      ? ""
-      : `<line x1="15" y1="${dueLineY}" x2="${cardWidth - 15}" y2="${dueLineY}" stroke="#edf0f2"/><text x="15" y="${dueBaseline}" font-family="${fontFamily}" font-size="${dueFontSize}" fill="#86939d">过期时间 · ${htmlEscape(items[0].DueAt)}</text>`;
-    const markup = `<g transform="translate(0 0)"><rect width="${cardWidth}" height="${height}" rx="7" fill="#ffffff" stroke="#b6c8d6"/><text x="15" y="${14 + headingFontSize}" font-family="${fontFamily}" font-size="${headingFontSize}" font-weight="650" fill="#263746">${htmlEscape(title)}</text><text x="${cardWidth - 15}" y="${14 + countFontSize}" text-anchor="end" font-family="${fontFamily}" font-size="${countFontSize}" fill="#798895">${htmlEscape(count)}</text>${itemMarkup}${dueMarkup}</g>`;
-    return { markup, height };
-  });
-
-  const columns = Math.max(1, Math.floor((width - padding * 2 + cardGap) / (cardWidth + cardGap)));
-  let contentTop = 42 + 15;
-  let gridMarkup = "";
-  if (viewingExpired) {
-    contentTop += 30;
-    gridMarkup += `<text x="${padding}" y="${42 + 15 + 18}" font-family="${fontFamily}" font-size="18" font-weight="600" fill="#17212b">过期作业</text>`;
-  }
-  let contentHeight = 160;
-  if (cardMarkup.length) {
-    // Stack cards independently in each column so a shorter card does not
-    // leave a blank gap above the next card in its column.
-    const columnTops = Array.from({ length: columns }, () => contentTop);
-    cardMarkup.forEach((card, index) => {
-      const column = index % columns;
-      const x = padding + column * (cardWidth + cardGap);
-      gridMarkup += `<g transform="translate(${x} ${columnTops[column]})">${card.markup}</g>`;
-      columnTops[column] += card.height + cardGap;
-    });
-    contentHeight = Math.max(...columnTops) - contentTop - cardGap;
-  } else {
-    const emptyTitle = viewingExpired ? "没有过期作业" : "还没有作业";
-    const emptyDescription = viewingExpired ? "过期作业会在这里保留一天。" : "点击底部“布置”给科目添加作业。";
-    const centerX = width / 2;
-    const centerY = contentTop + 80;
-    gridMarkup += `<circle cx="${centerX}" cy="${centerY - 28}" r="19" fill="#ffffff" stroke="#d7e5ef"/><text x="${centerX}" y="${centerY - 23}" text-anchor="middle" font-family="${fontFamily}" font-size="20" fill="#448bc1">⌖</text><text x="${centerX}" y="${centerY + 8}" text-anchor="middle" font-family="${fontFamily}" font-size="17" font-weight="600" fill="#43586b">${htmlEscape(emptyTitle)}</text><text x="${centerX}" y="${centerY + 34}" text-anchor="middle" font-family="${fontFamily}" font-size="12" fill="#687786">${htmlEscape(emptyDescription)}</text>`;
-  }
-  const height = Math.ceil(contentTop + contentHeight + 20 + 2);
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="${width}" height="${height}" fill="#edf4fc"/><rect width="${width}" height="42" fill="#0878d1"/><text x="13" y="27" font-family="${fontFamily}" font-size="17" font-weight="700" fill="#ffffff">${htmlEscape(settings.Pages.Basic.windowTitle)}</text>${gridMarkup}<rect x="0.5" y="0.5" width="${width - 1}" height="${height - 1}" fill="none" stroke="#d4e0ea"/></svg>`;
-}
-
-async function createBoardPngBlob(): Promise<Blob> {
-  const svg = new Blob([serializeBoardSvg()], { type: "image/svg+xml;charset=utf-8" });
-  const imageUrl = URL.createObjectURL(svg);
-  try {
-    const image = new Image();
-    const imageLoaded = new Promise<void>((resolve, reject) => {
-      image.onload = () => resolve();
-      image.onerror = () => reject(new Error("无法生成作业板图片"));
-    });
-    image.src = imageUrl;
-    await imageLoaded;
-    const canvas = document.createElement("canvas");
-    canvas.width = image.naturalWidth;
-    canvas.height = image.naturalHeight;
-    const context = canvas.getContext("2d");
-    if (!context) throw new Error("当前环境不支持图片导出");
-    context.drawImage(image, 0, 0);
-    return await new Promise<Blob>((resolve, reject) => {
-      canvas.toBlob((result) => result ? resolve(result) : reject(new Error("图片编码失败")), "image/png");
-    });
-  } finally {
-    URL.revokeObjectURL(imageUrl);
-  }
-}
-
 function openWeChatInBrowser(): void {
   const link = document.createElement("a");
   link.href = WECHAT_FILE_TRANSFER_URL;
@@ -2162,7 +1685,7 @@ async function shareBoardWithWeChat(): Promise<void> {
       throw new Error("当前环境不支持复制图片到剪贴板");
     }
     if (!isTauri()) openWeChatInBrowser();
-    const imageBlob = await createBoardPngBlob();
+    const imageBlob = await createBoardPngBlob(settings, homework, viewingExpired);
     await navigator.clipboard.write([
       new ClipboardItem({ "image/png": imageBlob }),
     ]);
@@ -2178,7 +1701,7 @@ async function shareBoardWithWeChat(): Promise<void> {
 }
 
 async function saveBoardImage(targetPath?: string): Promise<string> {
-  const image = new Uint8Array(await (await createBoardPngBlob()).arrayBuffer());
+  const image = new Uint8Array(await (await createBoardPngBlob(settings, homework, viewingExpired)).arrayBuffer());
   return invoke<string>("save_export_image", {
     image: Array.from(image),
     configuredPath: settings.Pages.Basic.quickExportPath,
@@ -2253,7 +1776,7 @@ async function exportBoardToCustomPath(): Promise<void> {
 }
 
 async function downloadBoardImage(): Promise<void> {
-  const imageUrl = URL.createObjectURL(await createBoardPngBlob());
+  const imageUrl = URL.createObjectURL(await createBoardPngBlob(settings, homework, viewingExpired));
   try {
     const link = document.createElement("a");
     link.href = imageUrl;
@@ -2273,7 +1796,11 @@ async function initialize(): Promise<void> {
       readFile<Record<string, HomeworkItem>>("Homework.json", HOMEWORK_KEY),
     ]);
     settings = normalizeSettings(loadedSettings);
+    if (loadedSettings === null) settings.Pages.Basic.onboardingCompleted = false;
+    onboardingActive = viewMode === null && !settings.Pages.Basic.onboardingCompleted;
+    applyTheme();
     homework = loadedHomework ?? {};
+    currentVersion = isTauri() ? await getVersion() : "0.1.0";
     const loadedSubjects = loadedSettings?.Pages?.Subjects?.items;
     const hasLegacyQuickFields = Array.isArray(loadedSubjects)
       && loadedSubjects.some((subject) => (
@@ -2285,6 +1812,12 @@ async function initialize(): Promise<void> {
       || loadedSettings.Pages?.Basic?.contentScale !== settings.Pages.Basic.contentScale
       || loadedSettings?.Pages?.Basic?.boardOpacity === undefined
       || loadedSettings?.Pages?.Basic?.hideDueDate === undefined
+      || loadedSettings?.Pages?.Basic?.autoCheckUpdates === undefined
+      || loadedSettings?.Pages?.Basic?.includePrerelease === undefined
+      || loadedSettings?.Pages?.Basic?.onboardingCompleted === undefined
+      || loadedSettings?.Pages?.Basic?.themeTop !== settings.Pages.Basic.themeTop
+      || loadedSettings?.Pages?.Basic?.themeBottom !== settings.Pages.Basic.themeBottom
+      || loadedSettings?.Pages?.Basic?.themeColor !== undefined
       || (loadedSettings !== null && "opacity" in (loadedSettings.Pages?.Basic ?? {}))
       || loadedSettings?.Pages?.Tags?.items === undefined
       || loadedSettings?.Pages?.Templates === undefined
@@ -2294,7 +1827,11 @@ async function initialize(): Promise<void> {
       await saveSettings();
     }
     if (loadedHomework === null) await saveHomework();
-    if (removeExpiredHomeworkPastRetention()) await saveHomework();
+    const retainedHomework = removeExpiredHomeworkPastRetention(homework);
+    if (retainedHomework !== null) {
+      homework = retainedHomework;
+      await saveHomework();
+    }
     if (viewMode === "editor") {
       editingSubjectId = search.get("subjectId");
       editingExpiredOnly = search.get("expiredOnly") === "true";
@@ -2338,11 +1875,28 @@ async function initialize(): Promise<void> {
         renderExportWindow();
       }
     } else {
-      renderBoard();
+      if (onboardingActive) {
+        renderSettings();
+        if (isTauri()) {
+          try {
+            autostartEnabled = await isAutostartEnabled();
+            renderSettings();
+          } catch (error) {
+            showToast(`读取开机自启状态失败：${String(error)}`);
+          }
+        }
+      } else {
+        renderBoard();
+      }
       await applyWindowSettings();
       await restoreWindowPosition();
       await listenForWindowPosition();
       await listenForPopupUpdates();
+      if (!onboardingActive && settings.Pages.Basic.autoCheckUpdates) {
+        void checkForUpdates(isTauri()).catch((error: unknown) => {
+          showToast(`启动时检查更新失败：${String(error)}`);
+        });
+      }
     }
   } catch (error) {
     if (root) {
@@ -2415,6 +1969,7 @@ async function listenForPopupUpdates(): Promise<void> {
     });
     await listen("settings-changed", async () => {
       settings = normalizeSettings(await readFile<Partial<Settings>>("Settings.json", SETTINGS_KEY));
+      applyTheme();
       await applyWindowSettings();
       renderBoard();
     });

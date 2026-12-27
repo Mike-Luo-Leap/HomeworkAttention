@@ -29,6 +29,7 @@
     "core:window:allow-unmaximize",
     "core:window:allow-unminimize",
     "opener:default",
-    "dialog:default"
+    "dialog:default",
+    "notification:default"
   ]
 }
