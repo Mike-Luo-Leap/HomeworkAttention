@@ -3,18 +3,18 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow, PhysicalPosition, PhysicalSize } from "@tauri-apps/api/window";
 import { disable as disableAutostart, enable as enableAutostart, isEnabled as isAutostartEnabled } from "@tauri-apps/plugin-autostart";
-import { save } from "@tauri-apps/plugin-dialog";
+import { open, save } from "@tauri-apps/plugin-dialog";
 import { isPermissionGranted, requestPermission, sendNotification } from "@tauri-apps/plugin-notification";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { createBoardPngBlob } from "./board-image";
+import { createBoardPngBlob, serializeBoardSvg } from "./board-image";
 import { isHomeworkExpired, localDateKey, removeExpiredHomeworkPastRetention, todayPlusOne } from "./homework-domain";
-import { normalizeKeypadFields, normalizeSettings, defaultSettings, DEFAULT_TAG_COLOR, DEFAULT_THEME_PALETTE, THEME_PALETTES, getTagTextColor } from "./settings-model";
+import { normalizeSettings, defaultSettings, DEFAULT_TAG_COLOR, DEFAULT_THEME_PALETTE, THEME_PALETTES, getTagTextColor } from "./settings-model";
 import { renderOnboardingView } from "./onboarding-view";
 import { renderSettingsView, renderSubjectDialog } from "./settings-view";
 import { sanitizeRichHtml } from "./rich-text";
 import { compareVersions, getLatestReleaseVersion } from "./update-service";
 import { htmlEscape, icon } from "./ui";
-import type { DataFile, HomeworkItem, Settings, SettingsPage } from "./types";
+import type { DataFile, HomeworkItem, HomeworkTag, Settings, SettingsPage, Subject, WebShareStatus } from "./types";
 
 const SETTINGS_KEY = "homework-attention-settings";
 const HOMEWORK_KEY = "homework-attention-homework";
@@ -39,23 +39,92 @@ let editingRecords: HomeworkItem[] = [];
 let editingExpiredOnly = false;
 let editorInitialState = "";
 let viewingExpired = false;
+let selectedExpiredDate = yesterdayDateKey();
 let subjectPickerOpen = false;
 let windowMaximized = false;
 let switchingMaximize = false;
 let restoreGeometry: { x: number; y: number; width: number; height: number } | null = null;
 let lastNormalGeometry: { x: number; y: number; width: number; height: number } | null = null;
 let sharingImage = false;
-let shareStatusMessage = "";
-let shareStatusIsError = false;
 let exportingImage = false;
-let exportStatusMessage = "";
-let exportStatusIsError = false;
 let resolvedQuickExportPath = "";
-let undoSnapshot: Record<string, HomeworkItem> | null = null;
+const UNDO_HISTORY_LIMIT = 12;
+let undoHistory: Array<Record<string, HomeworkItem>> = [];
+type ReorderDragState = {
+  pointerId: number;
+  item: HTMLElement;
+  list: HTMLElement;
+  startX: number;
+  startY: number;
+  lastX: number;
+  lastY: number;
+  offsetX: number;
+  offsetY: number;
+  started: boolean;
+  ghost: HTMLElement | null;
+  target: HTMLElement | null;
+  after: boolean;
+  scrollFrame: number;
+};
+let activeReorder: ReorderDragState | null = null;
 let toastTimeout = 0;
+let effectiveContentScale = 110;
+let boardResizeObserver: ResizeObserver | null = null;
+let boardLayoutFrame = 0;
+let lastBoardMetrics = "";
+let exportPreviewUrl = "";
+let exportPreviewPromise: Promise<void> | null = null;
+let exportPreviewFailed = false;
+let webShareStatus: WebShareStatus = {
+  enabled: false,
+  phase: "stopped",
+  publicUrl: "",
+  localUrl: "",
+  message: "",
+};
+let webShareSnapshotTimer = 0;
+let webShareSyncChain: Promise<void> = Promise.resolve();
+const EXPIRED_VIEW_TIMEOUT_MS = 15000;
+const footerActionElements = new Map<string, HTMLElement>();
+let expiredViewTimeout = 0;
+let expiredViewActivityBound = false;
 const root = document.querySelector<HTMLElement>("#app");
 const search = new URLSearchParams(window.location.search);
 const viewMode = search.get("view");
+
+document.addEventListener("contextmenu", (event) => {
+  event.preventDefault();
+}, { capture: true });
+
+function shiftLocalDateKey(days: number, base = new Date()): string {
+  const date = new Date(base.getFullYear(), base.getMonth(), base.getDate());
+  date.setDate(date.getDate() + days);
+  return localDateKey(date);
+}
+
+function yesterdayDateKey(): string {
+  return shiftLocalDateKey(-1);
+}
+
+function formatMonthDay(dateKey: string): string {
+  const [, month, day] = dateKey.split("-");
+  return `${Number(month)}/${Number(day)}`;
+}
+
+function getExpiredDateTabs(): string[] {
+  const dates = new Set<string>([yesterdayDateKey()]);
+  for (const item of Object.values(homework)) {
+    if (isHomeworkExpired(item)) dates.add(item.DueAt);
+  }
+  return [...dates].sort((first, second) => second.localeCompare(first));
+}
+
+function pushUndoSnapshot(snapshot: Record<string, HomeworkItem> = homework): void {
+  undoHistory.push(structuredClone(snapshot));
+  if (undoHistory.length > UNDO_HISTORY_LIMIT) {
+    undoHistory.splice(0, undoHistory.length - UNDO_HISTORY_LIMIT);
+  }
+}
 
 function hasActiveHomework(subjectId: string): boolean {
   return Object.values(homework).some((item) => item.SubjectId === subjectId && !isHomeworkExpired(item));
@@ -102,8 +171,9 @@ async function saveHomework(): Promise<void> {
   await notifyDataChanged("homework-changed");
 }
 
-async function notifyDataChanged(event: "settings-changed" | "homework-changed"): Promise<void> {
-  if (isTauri()) await emit(event);
+function notifyDataChanged(event: "settings-changed" | "homework-changed"): Promise<void> | void {
+  // Only popup windows need to broadcast changes back to the main board.
+  if (isTauri() && viewMode !== null) return emit(event);
 }
 
 async function openPopup(view: "editor" | "settings" | "export", subjectId?: string, expiredOnly = false): Promise<void> {
@@ -127,6 +197,30 @@ function showToast(message: string): void {
   toast.classList.add("visible");
   window.clearTimeout(toastTimeout);
   toastTimeout = window.setTimeout(() => toast.classList.remove("visible"), 2600);
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall back to a temporary textarea below.
+  }
+  try {
+    const textarea = document.createElement("textarea");
+    textarea.value = text;
+    textarea.style.position = "fixed";
+    textarea.style.opacity = "0";
+    document.body.append(textarea);
+    textarea.select();
+    const copied = document.execCommand("copy");
+    textarea.remove();
+    return copied;
+  } catch {
+    return false;
+  }
 }
 
 function confirmAction(
@@ -168,7 +262,7 @@ function confirmAction(
   });
 }
 
-function renderBoard(): void {
+function renderBoard(previousFooterRects?: Map<string, DOMRect>): void {
   if (!root) return;
   if (onboardingActive) {
     renderSettings();
@@ -176,63 +270,79 @@ function renderBoard(): void {
   }
   const basic = settings.Pages.Basic;
   const subjects = settings.Pages.Subjects.items;
+  const expiredDateTabs = getExpiredDateTabs();
+  if (viewingExpired && !expiredDateTabs.includes(selectedExpiredDate)) {
+    selectedExpiredDate = yesterdayDateKey();
+  }
   const subjectsWithHomework = subjects
     .map((subject) => ({
       subject,
-      items: Object.values(homework).filter((item) => (
-        item.SubjectId === subject.Id && isHomeworkExpired(item) === viewingExpired
-      )),
+      items: Object.values(homework).filter((item) => {
+        if (item.SubjectId !== subject.Id) return false;
+        const expired = isHomeworkExpired(item);
+        return viewingExpired ? expired && item.DueAt === selectedExpiredDate : !expired;
+      }),
     }))
     .filter(({ items }) => items.length > 0);
   const groupsMarkup = subjectsWithHomework.length
     ? `<div class="subject-card-grid">${subjectsWithHomework.map(({ subject, items }) => {
-        return `
-          <button class="subject-card" data-subject-card="${subject.Id}" ${locked ? "" : "tabindex=-1"}>
-            <span class="subject-card-heading"><strong>${htmlEscape(subject.Name)}</strong><span class="subject-card-count">${items.length} 条作业</span></span>
+        const cardContent = `
+            <span class="subject-card-heading"><strong>${htmlEscape(subject.Name)}</strong>${basic.hideHomeworkCount ? "" : `<span class="subject-card-count">${items.length} 条作业</span>`}</span>
             <span class="subject-card-preview">${items.map((item) => `<span class="subject-preview-line"><span class="subject-preview-body"><span class="subject-preview-content">${sanitizeRichHtml(item.ContentHtml)}</span>${renderSelectedTagBadges(item.Tags ?? [])}</span></span>`).join("")}</span>
-            ${basic.hideDueDate ? "" : `<span class="subject-card-due">过期时间 · ${htmlEscape(items[0].DueAt)}</span>`}
+            ${basic.hideDueDate ? "" : `<span class="subject-card-due">过期时间 · ${htmlEscape(items[0].DueAt)}</span>`}`;
+        return viewingExpired
+          ? `<article class="subject-card is-readonly" aria-label="${htmlEscape(subject.Name)}，${items.length} 条过期作业">${cardContent}</article>`
+          : `
+          <button class="subject-card" data-subject-card="${subject.Id}" ${locked ? "" : "tabindex=-1"}>
+            ${cardContent}
             <span class="subject-card-open">${icon("chevron")}</span>
           </button>`;
       }).join("")}</div>`
     : `<div class="empty-board"><span class="empty-icon">${icon("pin")}</span><strong>${viewingExpired ? "没有过期作业" : "还没有作业"}</strong><span>${viewingExpired ? "过期作业会在这里保留一天。" : "点击底部“布置”给科目添加作业。"}</span></div>`;
 
   const zoom = basic.zoom / 100;
-  const contentScale = basic.contentScale / 100;
-  const cardScale = Number((basic.contentScale / 110).toFixed(4));
+  const initialScale = basic.autoFontSize ? 110 : basic.contentScale;
+  effectiveContentScale = initialScale;
+  const contentScale = initialScale / 100;
+  const cardScale = Number((initialScale / 110).toFixed(4));
   const boardOpacity = Number((basic.boardOpacity / 100).toFixed(2));
   root.innerHTML = `
-    <main class="app-shell ${locked ? "is-locked" : "is-unlocked"} ${basic.hideDueDate ? "hide-due" : ""}" style="zoom:${zoom};--content-scale:${contentScale};--card-scale:${cardScale};--board-opacity:${boardOpacity}">
+    <main class="app-shell ${locked ? "is-locked" : "is-unlocked"} ${basic.hideDueDate ? "hide-due" : ""} ${basic.compactMode ? "is-compact" : ""} ${basic.autoFontSize ? "auto-font-enabled" : ""}" style="zoom:${zoom};--content-scale:${contentScale};--card-scale:${cardScale};--board-opacity:${boardOpacity}">
       <header class="titlebar">
         <div class="app-title" data-drag-handle>${htmlEscape(basic.windowTitle)}</div>
         <div class="titlebar-actions">
-          <button class="icon-button ${menuOpen ? "active" : ""}" data-action="menu" aria-label="更多选项" title="更多选项" ${locked ? "" : "disabled"}>${icon("menu")}</button>
-          <button class="icon-button" data-action="undo" aria-label="撤销" title="撤销" ${undoSnapshot && locked ? "" : "disabled"}>${icon("undo")}</button>
+          <button class="icon-button ${menuOpen ? "active" : ""}" data-action="menu" aria-label="更多选项" title="更多选项">${icon("menu")}</button>
+          <button class="icon-button" data-action="undo" aria-label="撤销" title="撤销" ${undoHistory.length && locked ? "" : "disabled"}>${icon("undo")}</button>
           <button class="icon-button ${!locked ? "active" : ""}" data-action="lock" aria-label="${locked ? "解锁窗口" : "锁定窗口"}" title="${locked ? "点击解锁并移动窗口" : "点击锁定窗口"}">
             <span class="lock-track"><span class="lock-thumb">${icon(locked ? "lock" : "unlock")}</span></span>
           </button>
           <span class="toolbar-divider"></span>
-          <button class="icon-button" data-action="export" aria-label="发送作业图片" title="发送作业图片" ${locked ? "" : "disabled"}>${icon("image")}</button>
-          <button class="icon-button" data-action="maximize" aria-label="${windowMaximized ? "还原窗口大小" : "最大化窗口"}" title="${windowMaximized ? "还原窗口大小" : "最大化窗口"}" ${locked ? "" : "disabled"}>${icon(windowMaximized ? "restore" : "maximize")}</button>
-          <button class="icon-button minimize-button" data-action="minimize" aria-label="隐藏到系统托盘" title="隐藏到系统托盘" ${locked ? "" : "disabled"}><span></span></button>
+          <button class="icon-button" data-action="export" aria-label="发送作业图片" title="发送作业图片">${icon("image")}</button>
+          <button class="icon-button" data-action="maximize" aria-label="${windowMaximized ? "还原窗口大小" : "最大化窗口"}" title="${windowMaximized ? "还原窗口大小" : "最大化窗口"}">${icon(windowMaximized ? "restore" : "maximize")}</button>
+          <button class="icon-button minimize-button" data-action="minimize" aria-label="隐藏到系统托盘" title="隐藏到系统托盘"><span></span></button>
         </div>
         ${menuOpen ? renderMenu() : ""}
       </header>
       <div class="board-area">
         <div class="board">
-          ${viewingExpired ? `<h2 class="board-view-heading">过期作业</h2>` : ""}
+          ${viewingExpired ? `<h2 class="board-view-heading">过期作业</h2>
+          <div class="expired-date-tabs" role="tablist" aria-label="过期作业日期">
+            ${expiredDateTabs.map((date) => `<button class="expired-date-tab${date === selectedExpiredDate ? " selected" : ""}" type="button" role="tab" aria-selected="${date === selectedExpiredDate}" data-action="select-expired-date" data-date="${date}">${formatMonthDay(date)}</button>`).join("")}
+          </div>` : ""}
           ${groupsMarkup}
         </div>
         ${!locked ? `<div class="unlock-guide">
           <div class="unlock-guide-card">
+            <div class="guide-window-illustration"><div class="guide-window-frame"><span></span></div><i></i><b></b></div>
             <p>窗口已解锁</p>
             <span>拖动标题栏移动窗口，拖动边缘调整大小。</span>
             <small>作业内容编辑已暂停，点击右上角锁定按钮继续编辑。</small>
           </div>
         </div>` : ""}
         <footer class="board-footer">
-          ${locked ? `<div class="board-footer-actions"><div class="content-size-controls" aria-label="作业文字大小"><button data-action="content-smaller" aria-label="缩小作业文字" title="缩小作业文字">A−</button><button data-action="content-larger" aria-label="放大作业文字" title="放大作业文字">A+</button></div>${viewingExpired
+          ${locked ? `<div class="board-footer-actions"><div class="content-size-controls" aria-label="作业文字大小"><button class="auto-font-toggle" data-action="toggle-auto-font" aria-label="自动字体大小" aria-pressed="${basic.autoFontSize}" title="自动字体大小">A</button><button class="manual-size-button" data-action="content-smaller" aria-label="缩小作业文字" title="缩小作业文字">-</button><button class="manual-size-button" data-action="content-larger" aria-label="放大作业文字" title="放大作业文字">+</button></div>${viewingExpired
             ? `<button class="add-homework expired-homework-toggle" data-action="toggle-expired">${icon("chevron")}<span>返回作业</span></button>`
-            : `<button class="expired-homework-toggle" data-action="toggle-expired"><span>查看过期的作业</span></button><button class="add-homework" data-action="add">${icon("add")}<span>布置</span></button>`}</div>` : `<span class="move-hint">${icon("unlock")}窗口已解锁，拖动标题栏移动 · 内容编辑已暂停</span>`}
+            : `<button class="expired-homework-toggle" data-action="toggle-expired"><span>过期作业</span></button><button class="add-homework" data-action="add">${icon("add")}<span>布置</span></button>`}</div>` : `<span class="move-hint">${icon("unlock")}窗口已解锁，拖动标题栏移动 · 内容编辑已暂停</span>`}
         </footer>
       </div>
       <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -241,7 +351,421 @@ function renderBoard(): void {
       ${renderSubjectDialog(settings, subjectDialogOpen)}
     </main>`;
   attachBoardEvents();
+  applyBoardLayout();
+  observeBoardLayout();
   applyWindowSettings().catch((error: unknown) => showToast(`窗口设置失败：${String(error)}`));
+  scheduleExpiredViewAutoReturn();
+  if (previousFooterRects) animateFooterActions(previousFooterRects);
+  scheduleWebShareSnapshotUpdate();
+}
+
+function captureFooterActions(): Map<string, DOMRect> {
+  const rects = new Map<string, DOMRect>();
+  footerActionElements.clear();
+  root?.querySelectorAll<HTMLElement>(".board-footer-actions [data-action]").forEach((element) => {
+    const action = element.dataset.action;
+    if (!action) return;
+    rects.set(action, element.getBoundingClientRect());
+    footerActionElements.set(action, element);
+  });
+  return rects;
+}
+
+function animateFooterActionExit(element: HTMLElement, rect: DOMRect): void {
+  if (typeof Element.prototype.animate !== "function") return;
+  const zoom = settings.Pages.Basic.zoom / 100 || 1;
+  const ghost = element.cloneNode(true) as HTMLElement;
+  ghost.removeAttribute("data-action");
+  ghost.setAttribute("aria-hidden", "true");
+  ghost.tabIndex = -1;
+  Object.assign(ghost.style, {
+    position: "fixed",
+    left: `${rect.left / zoom}px`,
+    top: `${rect.top / zoom}px`,
+    width: `${rect.width / zoom}px`,
+    height: `${rect.height / zoom}px`,
+    minWidth: "0",
+    maxWidth: "none",
+    margin: "0",
+    overflow: "hidden",
+    whiteSpace: "nowrap",
+    pointerEvents: "none",
+    zIndex: "6",
+    zoom: String(zoom),
+  });
+  document.body.append(ghost);
+  // Match the `.auto-font-enabled .manual-size-button` hide transition:
+  // width/padding collapse over 220ms, opacity over 180ms, scale over 200ms.
+  ghost.animate(
+    [
+      { width: `${rect.width / zoom}px` },
+      { width: "0px" },
+    ],
+    { duration: 220, easing: "ease", fill: "forwards" },
+  );
+  ghost.animate(
+    [
+      { opacity: 1 },
+      { opacity: 0 },
+    ],
+    { duration: 180, easing: "ease", fill: "forwards" },
+  );
+  const scale = ghost.animate(
+    [
+      { transform: "scale(1)" },
+      { transform: "scale(0.7)" },
+    ],
+    { duration: 200, easing: "ease", fill: "forwards" },
+  );
+  const cleanup = (): void => ghost.remove();
+  scale.addEventListener("finish", cleanup);
+  window.setTimeout(cleanup, 420);
+}
+
+function animateFooterActionEnter(element: HTMLElement, rect: DOMRect): void {
+  if (typeof Element.prototype.animate !== "function") return;
+  const zoom = settings.Pages.Basic.zoom / 100 || 1;
+  const width = rect.width / zoom;
+  element.style.overflow = "hidden";
+  element.style.whiteSpace = "nowrap";
+  const cleanup = (): void => {
+    element.style.overflow = "";
+    element.style.whiteSpace = "";
+  };
+  // Reverse of the hide transition: width/padding expand over 220ms, opacity
+  // over 180ms, scale over 200ms. The expanding box pushes its neighbours back
+  // into place naturally, matching the “- +” reveal.
+  const widthAnimation = element.animate(
+    [
+      { width: "0px", minWidth: "0px" },
+      { width: `${width}px`, minWidth: `${width}px` },
+    ],
+    { duration: 220, easing: "ease" },
+  );
+  element.animate(
+    [
+      { opacity: 0 },
+      { opacity: 1 },
+    ],
+    { duration: 180, easing: "ease" },
+  );
+  element.animate(
+    [
+      { transform: "scale(0.7)" },
+      { transform: "scale(1)" },
+    ],
+    { duration: 200, easing: "ease" },
+  );
+  widthAnimation.addEventListener("finish", cleanup);
+  window.setTimeout(cleanup, 420);
+}
+
+function animateFooterActions(previous: Map<string, DOMRect>): void {
+  if (!previous.size || typeof Element.prototype.animate !== "function") return;
+  const zoom = settings.Pages.Basic.zoom / 100 || 1;
+  const actionElements = root
+    ? Array.from(root.querySelectorAll<HTMLElement>(".board-footer-actions [data-action]"))
+    : [];
+  const currentActions = new Set(actionElements
+    .map((element) => element.dataset.action ?? "")
+    .filter(Boolean));
+  // Returning from the expired view brings “+布置” back; the expanding button
+  // itself shifts the toggle back, so the toggle only swaps its label/icon.
+  const returningFromExpired = !previous.has("add") && currentActions.has("add");
+  actionElements.forEach((element) => {
+    const action = element.dataset.action ?? "";
+    const oldRect = previous.get(action);
+    const newRect = element.getBoundingClientRect();
+    if (oldRect) {
+      const dx = (oldRect.left - newRect.left) / zoom;
+      const dy = (oldRect.top - newRect.top) / zoom;
+      const moved = Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5;
+      if (action === "toggle-expired") {
+        if (returningFromExpired) {
+          element.animate([
+            { opacity: 0.25, transform: "scale(0.9)" },
+            { opacity: 1, transform: "scale(1)" },
+          ], { duration: 280, easing: "cubic-bezier(0.22, 0.8, 0.25, 1)" });
+        } else {
+          element.animate([
+            { opacity: 0.25, transform: `translate(${dx}px, ${dy}px) scale(0.9)` },
+            { opacity: 1, transform: "translate(0px, 0px) scale(1)" },
+          ], { duration: 280, easing: "cubic-bezier(0.22, 0.8, 0.25, 1)" });
+        }
+      } else if (moved) {
+        element.animate([
+          { transform: `translate(${dx}px, ${dy}px)` },
+          { transform: "translate(0px, 0px)" },
+        ], { duration: 260, easing: "cubic-bezier(0.22, 0.8, 0.25, 1)" });
+      }
+    } else if (returningFromExpired && action === "add") {
+      animateFooterActionEnter(element, newRect);
+    } else {
+      element.animate([
+        { opacity: 0, transform: "translateY(6px) scale(0.92)" },
+        { opacity: 1, transform: "translateY(0px) scale(1)" },
+      ], { duration: 240, delay: 40, easing: "cubic-bezier(0.22, 0.8, 0.25, 1)", fill: "backwards" });
+    }
+  });
+  // Buttons that disappeared during this render (e.g. “+布置” when switching
+  // to the expired view) collapse with the same transition as “- +”.
+  previous.forEach((rect, action) => {
+    if (currentActions.has(action)) return;
+    const element = footerActionElements.get(action);
+    if (element) animateFooterActionExit(element, rect);
+  });
+  footerActionElements.clear();
+}
+
+function layoutCompactBoardCards(): void {
+  const shell = root?.querySelector<HTMLElement>(".app-shell");
+  const grid = root?.querySelector<HTMLElement>(".subject-card-grid");
+  const cards = grid ? Array.from(grid.querySelectorAll<HTMLElement>(":scope > .subject-card")) : [];
+  if (!shell || !grid || !cards.length) return;
+  if (!settings.Pages.Basic.compactMode) {
+    cards.forEach((card) => {
+      card.style.width = "";
+      card.style.flex = "";
+      card.style.marginRight = "";
+    });
+    return;
+  }
+
+  const zoom = settings.Pages.Basic.zoom / 100 || 1;
+  const cardScale = effectiveContentScale / 110;
+  const baseWidth = 280 * cardScale;
+  const minWidth = 84 * cardScale;
+  // When the window is maximized, auto-width cards must stay at least as wide
+  // as a card in fixed-width mode (280px scaled by the card scale).
+  const floorWidth = Math.max(minWidth, windowMaximized ? baseWidth : 0);
+  const maxWidth = Math.max(baseWidth * 1.32, floorWidth);
+  const gap = 12 * cardScale;
+  const gridWidth = grid.getBoundingClientRect().width / zoom;
+  if (!(gridWidth > 0)) return;
+  const available = Math.max(minWidth, gridWidth);
+
+  const measurer = document.createElement("div");
+  measurer.className = "card-measure-host";
+  grid.append(measurer);
+  const measureCard = (
+    card: HTMLElement,
+    widthValue: string,
+    options: { hideDue?: boolean } = {},
+  ): { width: number; height: number; previewHeight: number } => {
+    const clone = card.cloneNode(true) as HTMLElement;
+    clone.style.position = "static";
+    clone.style.visibility = "hidden";
+    clone.style.pointerEvents = "none";
+    clone.style.flex = "0 0 auto";
+    clone.style.width = widthValue;
+    clone.style.minWidth = "0";
+    clone.style.maxWidth = "none";
+    clone.style.height = "auto";
+    clone.style.marginRight = "0";
+    if (options.hideDue) {
+      clone.querySelectorAll<HTMLElement>(".subject-card-due").forEach((due) => {
+        due.style.display = "none";
+      });
+    }
+    measurer.append(clone);
+    const rect = clone.getBoundingClientRect();
+    const preview = clone.querySelector<HTMLElement>(".subject-card-preview");
+    const previewHeight = preview ? preview.getBoundingClientRect().height / zoom : 0;
+    const result = { width: rect.width / zoom, height: rect.height / zoom, previewHeight };
+    clone.remove();
+    return result;
+  };
+
+  type Metric = {
+    card: HTMLElement;
+    natural: number;
+    preferred: number;
+    min: number;
+    width: number;
+  };
+  const metrics: Metric[] = cards.map((card) => {
+    const natural = measureCard(card, "max-content").width;
+    // Width needed so the homework preview never wraps: measure the card at
+    // max-content with the due-date footer excluded (a wrapped due date is fine).
+    const hasDueDate = Boolean(card.querySelector(".subject-card-due"));
+    const contentNatural = hasDueDate
+      ? measureCard(card, "max-content", { hideDue: true }).width
+      : natural;
+    const min = Math.max(floorWidth, Math.ceil((contentNatural + 0.01) * 100) / 100);
+    let preferred = baseWidth;
+    if (natural > baseWidth) {
+      preferred = Math.min(maxWidth, natural);
+      if (natural > maxWidth) {
+        preferred = baseWidth;
+        const baseHeight = measureCard(card, `${baseWidth}px`).height;
+        const maxHeight = measureCard(card, `${maxWidth}px`).height;
+        if (maxHeight < baseHeight - 0.5) {
+          let low = baseWidth;
+          let high = maxWidth;
+          for (let step = 0; step < 9; step += 1) {
+            const middle = (low + high) / 2;
+            if (measureCard(card, `${middle}px`).height <= maxHeight + 0.5) high = middle;
+            else low = middle;
+          }
+          preferred = Math.ceil(high * 100) / 100;
+        }
+      }
+    }
+    preferred = Math.max(min, Math.min(preferred, maxWidth, available));
+    return { card, natural, preferred, min, width: Math.min(available, Math.max(preferred, min)) };
+  });
+
+  const rows: Metric[][] = [];
+  let currentRow: Metric[] = [];
+  const sumWithGap = (row: Metric[], key: "width" | "min"): number => (
+    row.reduce((total, item) => total + item[key], 0) + gap * Math.max(0, row.length - 1)
+  );
+  for (const metric of metrics) {
+    // Pack only cards that can share the row without wrapping their preview
+    // content. Row membership then depends on content and available width,
+    // not on whether a card happens to be alone at the end of the board.
+    if (!currentRow.length || sumWithGap([...currentRow, metric], "min") <= available + 0.5) {
+      currentRow.push(metric);
+    } else {
+      rows.push(currentRow);
+      currentRow = [metric];
+    }
+  }
+  if (currentRow.length) rows.push(currentRow);
+
+  for (const row of rows) {
+    if (!row.length) continue;
+    const total = sumWithGap(row, "width");
+    if (total > available + 0.5) {
+      const deficit = total - available;
+      // Cards with little content have more slack above the width their
+      // preview needs, so they give up space first.
+      const capacities = row.map((metric) => Math.max(0, metric.width - metric.min));
+      const capacity = capacities.reduce((sum, value) => sum + value, 0);
+      const shrink = Math.min(deficit, capacity);
+      if (shrink > 0 && capacity > 0) {
+        row.forEach((metric, index) => {
+          metric.width = Math.max(metric.min, metric.width - shrink * (capacities[index] / capacity));
+        });
+      }
+    }
+
+    // In both normal and maximized windows, if the empty space to the right of
+    // the row's last card is narrower than one original card, stretch the row
+    // and split that extra width evenly across every card in the row.
+    const surplus = available - sumWithGap(row, "width");
+    if (surplus > 0.5 && surplus <= baseWidth + 0.5) {
+      const share = surplus / row.length;
+      row.forEach((metric) => {
+        metric.width += share;
+      });
+      const assigned = sumWithGap(row, "width");
+      row[row.length - 1].width += available - assigned;
+    }
+  }
+  measurer.remove();
+  metrics.forEach((metric) => {
+    metric.card.style.flex = "0 0 auto";
+    metric.card.style.width = `${metric.width}px`;
+    metric.card.style.marginRight = "";
+  });
+}
+
+function applyBoardLayout(): void {
+  const shell = root?.querySelector<HTMLElement>(".app-shell");
+  const board = root?.querySelector<HTMLElement>(".board");
+  if (!shell || !board) return;
+  const basic = settings.Pages.Basic;
+  shell.classList.toggle("is-compact", basic.compactMode);
+  shell.classList.toggle("auto-font-enabled", basic.autoFontSize);
+  const setScale = (scale: number): void => {
+    effectiveContentScale = scale;
+    shell.style.setProperty("--content-scale", String(scale / 100));
+    shell.style.setProperty("--card-scale", String(Number((scale / 110).toFixed(4))));
+  };
+  const fits = (scale: number): boolean => {
+    setScale(scale);
+    layoutCompactBoardCards();
+    return board.scrollHeight <= board.clientHeight;
+  };
+  if (basic.autoFontSize) {
+    if (!fits(110)) {
+      if (!fits(80)) {
+        fits(80);
+      } else {
+        let low = 80;
+        let high = 109;
+        while (low < high) {
+          const middle = Math.ceil((low + high) / 2);
+          if (fits(middle)) low = middle;
+          else high = middle - 1;
+        }
+        fits(low);
+      }
+    }
+  } else {
+    setScale(basic.contentScale);
+    layoutCompactBoardCards();
+  }
+  lastBoardMetrics = `${board.clientWidth}x${board.clientHeight}`;
+}
+
+function observeBoardLayout(): void {
+  boardResizeObserver?.disconnect();
+  boardResizeObserver = null;
+  const board = root?.querySelector<HTMLElement>(".board");
+  if (!board || typeof ResizeObserver === "undefined") return;
+  lastBoardMetrics = `${board.clientWidth}x${board.clientHeight}`;
+  boardResizeObserver = new ResizeObserver(() => {
+    const metrics = `${board.clientWidth}x${board.clientHeight}`;
+    if (metrics === lastBoardMetrics) return;
+    if (boardLayoutFrame) cancelAnimationFrame(boardLayoutFrame);
+    boardLayoutFrame = requestAnimationFrame(() => {
+      boardLayoutFrame = 0;
+      if (!board.isConnected) return;
+      const nextMetrics = `${board.clientWidth}x${board.clientHeight}`;
+      if (nextMetrics === lastBoardMetrics) return;
+      applyBoardLayout();
+    });
+  });
+  boardResizeObserver.observe(board);
+}
+
+function clearExpiredViewAutoReturn(): void {
+  if (!expiredViewTimeout) return;
+  window.clearTimeout(expiredViewTimeout);
+  expiredViewTimeout = 0;
+}
+
+function scheduleExpiredViewAutoReturn(): void {
+  clearExpiredViewAutoReturn();
+  if (!viewingExpired || !locked || viewMode) return;
+  expiredViewTimeout = window.setTimeout(() => {
+    expiredViewTimeout = 0;
+    if (!viewingExpired || !locked || viewMode) return;
+    const previousFooterRects = captureFooterActions();
+    viewingExpired = false;
+    menuOpen = false;
+    subjectPickerOpen = false;
+    renderBoard(previousFooterRects);
+  }, EXPIRED_VIEW_TIMEOUT_MS);
+}
+
+function noteExpiredViewActivity(): void {
+  if (!viewingExpired || !locked || viewMode) return;
+  scheduleExpiredViewAutoReturn();
+}
+
+function bindExpiredViewActivity(): void {
+  if (expiredViewActivityBound) return;
+  expiredViewActivityBound = true;
+  window.addEventListener("pointerdown", noteExpiredViewActivity, { passive: true });
+  window.addEventListener("pointermove", noteExpiredViewActivity, { passive: true });
+  window.addEventListener("touchstart", noteExpiredViewActivity, { passive: true });
+  window.addEventListener("touchmove", noteExpiredViewActivity, { passive: true });
+  window.addEventListener("wheel", noteExpiredViewActivity, { passive: true });
+  window.addEventListener("keydown", noteExpiredViewActivity);
+  window.addEventListener("scroll", noteExpiredViewActivity, { capture: true, passive: true });
 }
 
 function renderMenu(): string {
@@ -249,7 +773,7 @@ function renderMenu(): string {
     <div class="menu-panel" role="menu">
       <div class="menu-heading">${icon("settings")}<span>更多选项</span></div>
       <div class="menu-setting-row"><span>界面缩放</span><span class="menu-stepper"><button data-action="zoom-out" aria-label="缩小">−</button><span>${settings.Pages.Basic.zoom}%</span><button data-action="zoom-in" aria-label="放大">＋</button></span></div>
-      <div class="menu-setting-row"><span>背景不透明度</span><span class="menu-stepper"><button data-action="opacity-down" aria-label="降低不透明度">−</button><span>${settings.Pages.Basic.boardOpacity}%</span><button data-action="opacity-up" aria-label="提高不透明度">＋</button></span></div>
+      <div class="menu-setting-row"><span>主界面透明度</span><span class="menu-stepper"><button data-action="opacity-down" aria-label="降低透明度">−</button><span>${settings.Pages.Basic.boardOpacity}%</span><button data-action="opacity-up" aria-label="提高透明度">＋</button></span></div>
       <div class="menu-separator"></div>
       <button class="menu-item" data-action="clear" ${Object.keys(homework).length === 0 || !locked ? "disabled" : ""}>${icon("trash")}<span>一键清除作业</span></button>
       <button class="menu-item" data-action="settings" ${!locked ? "disabled" : ""}>${icon("settings")}<span>设置</span></button>
@@ -259,47 +783,76 @@ function renderMenu(): string {
 
 function renderExportWindow(): void {
   if (!root) return;
+  boardResizeObserver?.disconnect();
+  boardResizeObserver = null;
   const nativePopup = isTauri() && viewMode === "export";
   const quickPath = resolvedQuickExportPath
     || settings.Pages.Basic.quickExportPath
     || (isTauri() ? "正在读取系统图片目录…" : "浏览器默认下载目录");
+  const previewMarkup = exportPreviewUrl
+    ? `<img class="export-preview-image" src="${exportPreviewUrl}" alt="作业图片预览">`
+    : exportPreviewFailed
+      ? `<span class="export-preview-error">无法生成预览</span>`
+      : `<span class="export-preview-loading">正在生成预览…</span>`;
   root.innerHTML = `
-    <main class="settings-shell export-shell">
+    <main class="settings-shell export-shell ${nativePopup ? "is-native-popup" : ""}">
       ${nativePopup ? "" : `<header class="settings-titlebar"><span class="settings-app-icon">${icon("image")}</span><span>导出作业图片</span><span class="settings-window-caption">作业板</span><button class="icon-button settings-close" data-action="close-export" aria-label="关闭导出窗口">${icon("close")}</button></header>`}
-      <header class="settings-banner export-banner"><h1>导出作业图片</h1><span>保存到本机，或发送到微信</span></header>
+      <header class="settings-banner export-banner"><h1>导出作业图片</h1><span>保存到本机，或发送到微信文件传输助手</span></header>
       <div class="export-columns">
-        <section class="export-column export-local-panel" aria-labelledby="local-export-title">
-          <div class="export-column-heading"><span class="export-column-icon">${icon("image")}</span><h2 id="local-export-title">保存到本机</h2></div>
-          <button class="export-action-button" data-action="quick-export" ${exportingImage ? "disabled" : ""}>
-            <span class="export-action-icon">${icon("quick")}</span>
-            <span class="export-action-copy"><strong>${exportingImage ? "正在导出…" : "快捷导出"}</strong><small>直接保存到下方显示的文件夹</small></span>
-          </button>
-          <p class="export-path-info">当前快捷导出路径：<strong>${htmlEscape(quickPath)}</strong></p>
-          <div class="export-column-spacer"></div>
-          <button class="export-action-button secondary-export-button" data-action="custom-export" ${exportingImage ? "disabled" : ""}>
-            <span class="export-action-icon">${icon("folder")}</span>
-            <span class="export-action-copy"><strong>手动选择保存位置</strong><small>打开系统保存窗口，选择文件名和位置</small></span>
-          </button>
-          <p class="export-status ${exportStatusIsError ? "is-error" : ""}" role="status" aria-live="polite">${htmlEscape(exportStatusMessage)}</p>
+        <section class="export-preview-panel" aria-label="导出图片预览">
+          <div class="export-preview-heading"><span class="export-column-icon">${icon("image")}</span><div><h2>图片预览</h2><span>导出后的作业板效果</span></div></div>
+          <div class="export-preview-frame" data-export-preview>${previewMarkup}</div>
         </section>
-        <section class="export-column export-share-panel" aria-labelledby="share-export-title">
-          <div class="export-column-heading"><span class="export-column-icon">${icon("quick")}</span><h2 id="share-export-title">发送到微信</h2></div>
-          <button class="export-action-button share-action-button" data-action="share-image" ${sharingImage ? "disabled" : ""}>
-            <span class="export-action-icon">${icon("image")}</span>
-            <span class="export-action-copy"><strong>${sharingImage ? "正在准备图片…" : "复制并打开微信文件传输助手"}</strong><small>图片会复制到剪贴板，并打开微信网页</small></span>
-          </button>
-          <p class="share-intro">打开微信文件传输助手后，用手机微信扫码登录，再把图片粘贴发送给自己。</p>
-          <ol class="share-steps">
-            <li><div class="share-step-copy"><strong>扫码登录</strong><span>使用手机微信扫描电脑屏幕上的二维码，并在手机上确认登录。</span></div></li>
-            <li><div class="share-step-copy"><strong>打开文件传输助手</strong><span>在网页会话列表中点按“文件传输助手”。</span></div></li>
-            <li><div class="share-step-copy"><strong>粘贴并发送</strong><span>点按消息输入区并选择“粘贴”，然后点发送。触摸屏可长按输入区调出粘贴菜单。</span></div></li>
-          </ol>
-          <p class="share-status ${shareStatusIsError ? "is-error" : ""}" role="status" aria-live="polite">${htmlEscape(shareStatusMessage)}</p>
-        </section>
+        <div class="export-side-panels">
+          <section class="export-column export-local-panel" aria-labelledby="local-export-title">
+            <div class="export-column-heading"><span class="export-column-icon">${icon("image")}</span><h2 id="local-export-title">保存到本机</h2></div>
+            <button class="export-action-button" data-action="quick-export" ${exportingImage ? "disabled" : ""}>
+              <span class="export-action-icon">${icon("quick")}</span>
+              <span class="export-action-copy"><strong>${exportingImage ? "正在导出…" : "快捷导出"}</strong><small>直接保存到下方显示的文件夹</small></span>
+            </button>
+            <p class="export-path-info">当前快捷导出路径：<strong>${htmlEscape(quickPath)}</strong></p>
+            <button class="export-action-button secondary-export-button" data-action="custom-export" ${exportingImage ? "disabled" : ""}>
+              <span class="export-action-icon">${icon("folder")}</span>
+              <span class="export-action-copy"><strong>手动选择保存位置</strong><small>打开系统保存窗口，选择文件名和位置</small></span>
+            </button>
+          </section>
+          <section class="export-column export-share-panel" aria-labelledby="share-export-title">
+            <div class="export-column-heading"><span class="export-column-icon">${icon("quick")}</span><h2 id="share-export-title">发送到微信文件传输助手</h2></div>
+            <button class="export-action-button share-action-button" data-action="share-image" ${sharingImage ? "disabled" : ""}>
+              <span class="export-action-icon">${icon("image")}</span>
+              <span class="export-action-copy"><strong>${sharingImage ? "正在准备图片…" : "复制并打开微信文件传输助手"}</strong><small>图片会复制到剪贴板，并打开微信文件传输助手网页版</small></span>
+            </button>
+            <p class="share-intro">点击后会先复制作业图片，再打开微信文件传输助手网页版。</p>
+          </section>
+        </div>
       </div>
       <div id="toast" class="toast settings-toast" role="status" aria-live="polite"></div>
     </main>`;
   attachBoardEvents();
+  if (!exportPreviewUrl && !exportPreviewFailed) void ensureExportPreview();
+}
+
+function ensureExportPreview(): Promise<void> {
+  if (exportPreviewPromise) return exportPreviewPromise;
+  exportPreviewPromise = (async () => {
+    try {
+      const blob = await createBoardPngBlob(settings, homework, viewingExpired, selectedExpiredDate);
+      if (exportPreviewUrl) URL.revokeObjectURL(exportPreviewUrl);
+      exportPreviewUrl = URL.createObjectURL(blob);
+      exportPreviewFailed = false;
+    } catch {
+      exportPreviewFailed = true;
+    } finally {
+      exportPreviewPromise = null;
+    }
+    const frame = root?.querySelector<HTMLElement>("[data-export-preview]");
+    if (frame) {
+      frame.innerHTML = exportPreviewUrl
+        ? `<img class="export-preview-image" src="${exportPreviewUrl}" alt="作业图片预览">`
+        : `<span class="export-preview-error">无法生成预览</span>`;
+    }
+  })();
+  return exportPreviewPromise;
 }
 
 function renderSubjectPicker(): string {
@@ -339,6 +892,18 @@ function renderEditorTemplateButtons(subjectId: string | null | undefined): stri
     .join("");
 }
 
+function getEditorKeypadFields(): string[] {
+  const seen = new Set<string>();
+  const fields: string[] = [];
+  for (const field of settings.Pages.QuickPhrases.items) {
+    const key = field.toLocaleLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    fields.push(field);
+  }
+  return fields;
+}
+
 function renderEditor(standalone = false): string {
   if (!editingSubjectId) return "";
   const earliestDueDate = todayPlusOne();
@@ -347,6 +912,7 @@ function renderEditor(standalone = false): string {
     ? recordDueDate
     : earliestDueDate;
   const templateFields = getEditorTemplates(editingSubjectId);
+  const keypadFields = getEditorKeypadFields();
   const rows = editingRecords.length
     ? editingRecords.map((record) => renderHomeworkLine(record.ContentHtml, record.Tags ?? [])).join("")
     : renderHomeworkLine("", []);
@@ -355,13 +921,13 @@ function renderEditor(standalone = false): string {
       <section class="editor-dialog" role="dialog" aria-modal="true" aria-labelledby="editor-title">
         <header class="dialog-header"><div><span class="dialog-kicker">HOMEWORK</span><h2 id="editor-title">${editingRecords.length ? "编辑作业" : "布置作业"}</h2></div>${standalone ? "" : `<button class="icon-button dialog-close" data-action="cancel-editor" aria-label="关闭">${icon("close")}</button>`}</header>
         <div class="editor-fields">
-          <label class="editor-field"><span class="field-label">科目</span><select class="select-field" id="homework-subject" ${editingRecords.length ? "disabled" : ""}>${settings.Pages.Subjects.items
+          <label class="editor-field"><span class="field-label">科目</span><select class="select-field" id="homework-subject" inputmode="none" virtualkeyboardpolicy="manual" ${editingRecords.length ? "disabled" : ""}>${settings.Pages.Subjects.items
             .filter((item) => editingRecords.length > 0
               || item.Id === editingSubjectId
               || !hasActiveHomework(item.Id))
             .map((item) => `<option value="${item.Id}" ${item.Id === editingSubjectId ? "selected" : ""}>${htmlEscape(item.Name)}</option>`)
             .join("")}</select></label>
-          <label class="editor-field due-editor-field"><span class="field-label">过期时间</span><input class="date-field" id="homework-due" type="date" min="${earliestDueDate}" value="${selectedDate}"></label>
+          <label class="editor-field due-editor-field"><span class="field-label">过期时间</span><input class="date-field" id="homework-due" type="date" inputmode="none" virtualkeyboardpolicy="manual" min="${earliestDueDate}" value="${selectedDate}"></label>
           <p class="field-caption">默认第二天；本学科作业共用一个过期时间。过期时间为交作业的时间。</p>
         </div>
         <div class="editor-layout">
@@ -392,13 +958,14 @@ function renderEditor(standalone = false): string {
             </div>
           </div>
           <aside class="editor-keypad" aria-label="输入键盘">
-            ${["1", "2", "3", "4", "5", "6", "7", "8", "9", "-", "0"].map((key) => `<button class="keypad-key" data-keypad="${key}">${key}</button>`).join("")}
-            <button class="keypad-key keypad-backspace" data-keypad="backspace" aria-label="退格">←</button>
-            <button class="keypad-key keypad-wide" data-keypad="，" aria-label="逗号">，</button>
-            <button class="keypad-key keypad-wide" data-keypad="space">空格</button>
-            <button class="keypad-key keypad-wide" data-keypad="enter">换行</button>
-            <div class="keypad-quick-fields" aria-label="常用快捷文本">
-              ${settings.Pages.Templates.Keypad.map((field) => `<button class="subject-quick-field" data-quick-field="${htmlEscape(field)}">${htmlEscape(field)}</button>`).join("")}
+            ${["1", "2", "3", "4", "5", "6", "7", "8", "9", ",", "0"].map((key) => `<button class="keypad-key" data-keypad="${key}">${key}</button>`).join("")}
+            <button class="keypad-key keypad-backspace" data-keypad="backspace" aria-label="退格">${icon("backspace")}</button>
+            <button class="keypad-key keypad-wide" data-keypad="-" aria-label="减号">-</button>
+            <button class="keypad-key keypad-wide keypad-space" data-keypad="space" aria-label="空格">${icon("space")}</button>
+            <button class="keypad-key keypad-wide keypad-enter" data-keypad="enter" aria-label="换行">${icon("enter")}</button>
+            <div class="keypad-quick-fields" aria-label="快捷短语">
+              <button class="subject-quick-field keypad-osk-button" data-action="open-osk" aria-label="打开系统虚拟键盘" title="打开系统虚拟键盘">${icon("keyboard")}</button>
+              ${keypadFields.map((field) => `<button class="subject-quick-field" data-quick-field="${htmlEscape(field)}">${htmlEscape(field)}</button>`).join("")}
             </div>
           </aside>
         </div>
@@ -415,7 +982,7 @@ function renderEditor(standalone = false): string {
 
 function renderHomeworkLine(contentHtml: string, selectedTagIds: string[]): string {
   const content = sanitizeRichHtml(contentHtml) || "<br>";
-  return `<li class="homework-entry" data-tags="${htmlEscape(selectedTagIds.join(","))}"><div class="homework-entry-content" contenteditable="true" role="textbox" aria-label="作业内容">${content}</div><div class="homework-entry-tags">${renderInlineTagBadges(selectedTagIds)}</div></li>`;
+  return `<li class="homework-entry" data-tags="${htmlEscape(selectedTagIds.join(","))}"><div class="homework-entry-content" contenteditable="true" inputmode="none" virtualkeyboardpolicy="manual" spellcheck="false" role="textbox" aria-label="作业内容">${content}</div><div class="homework-entry-tags">${renderInlineTagBadges(selectedTagIds)}</div></li>`;
 }
 
 function renderInlineTagBadges(selectedTagIds: string[]): string {
@@ -441,6 +1008,12 @@ let subjectDialogOpen: string | null | undefined;
 
 function renderSettings(): void {
   if (!root) return;
+  boardResizeObserver?.disconnect();
+  boardResizeObserver = null;
+  const previousContent = root.querySelector<HTMLElement>(".settings-content");
+  const previousScrollTop = previousContent?.dataset.page === settingsPage
+    ? previousContent.scrollTop
+    : 0;
   const isDesktop = isTauri();
   const model = {
     settings,
@@ -453,6 +1026,7 @@ function renderSettings(): void {
     updateAvailable,
     updateStatusMessage,
     subjectDialogOpen,
+    webShareStatus,
   };
   if (onboardingActive) {
     renderOnboardingView(root, {
@@ -463,6 +1037,8 @@ function renderSettings(): void {
   } else {
     renderSettingsView(root, model);
   }
+  const nextContent = root.querySelector<HTMLElement>(".settings-content");
+  if (nextContent) nextContent.scrollTop = previousScrollTop;
   attachSettingsEvents();
 }
 
@@ -523,7 +1099,7 @@ async function checkForUpdates(notifyIfAvailable: boolean): Promise<void> {
   }
 }
 
-async function handleBoardAction(action: string, subjectId?: string): Promise<void> {
+async function handleBoardAction(action: string, subjectId?: string, expiredDate?: string): Promise<void> {
   switch (action) {
     case "menu":
       menuOpen = !menuOpen;
@@ -536,16 +1112,32 @@ async function handleBoardAction(action: string, subjectId?: string): Promise<vo
       break;
     case "toggle-expired":
       if (locked) {
+        const previousFooterRects = captureFooterActions();
         viewingExpired = !viewingExpired;
+        if (viewingExpired) selectedExpiredDate = yesterdayDateKey();
         menuOpen = false;
+        renderBoard(previousFooterRects);
+      }
+      break;
+    case "select-expired-date":
+      if (locked && viewingExpired && expiredDate && expiredDate !== selectedExpiredDate) {
+        selectedExpiredDate = expiredDate;
         renderBoard();
       }
       break;
     case "undo":
-      if (undoSnapshot && locked) {
-        homework = undoSnapshot;
-        undoSnapshot = null;
-        await saveHomework();
+      if (undoHistory.length && locked) {
+        const currentHomework = homework;
+        const snapshot = undoHistory.pop();
+        if (!snapshot) break;
+        homework = snapshot;
+        try {
+          await saveHomework();
+        } catch (error) {
+          homework = currentHomework;
+          undoHistory.push(snapshot);
+          throw error;
+        }
         renderBoard();
         showToast("已撤销上一步操作");
       }
@@ -608,9 +1200,16 @@ async function handleBoardAction(action: string, subjectId?: string): Promise<vo
           danger: true,
         })
       ) {
-        undoSnapshot = structuredClone(homework);
+        const previousHomework = homework;
+        pushUndoSnapshot(previousHomework);
         homework = {};
-        await saveHomework();
+        try {
+          await saveHomework();
+        } catch (error) {
+          homework = previousHomework;
+          undoHistory.pop();
+          throw error;
+        }
         renderBoard();
         showToast("作业已清除，可以点击撤销恢复");
       }
@@ -633,8 +1232,12 @@ async function handleBoardAction(action: string, subjectId?: string): Promise<vo
       await saveSettings();
       renderBoard();
       break;
+    case "toggle-auto-font":
+      await toggleAutoFontSizeFromFooter();
+      break;
     case "content-larger":
     case "content-smaller":
+      if (settings.Pages.Basic.autoFontSize) break;
       settings.Pages.Basic.contentScale = Math.max(
         80,
         Math.min(150, settings.Pages.Basic.contentScale + (action === "content-larger" ? 10 : -10)),
@@ -644,10 +1247,6 @@ async function handleBoardAction(action: string, subjectId?: string): Promise<vo
       break;
     case "export":
       menuOpen = false;
-      exportStatusMessage = "";
-      exportStatusIsError = false;
-      shareStatusMessage = "";
-      shareStatusIsError = false;
       if (isTauri()) await openPopup("export");
       else {
         resolvedQuickExportPath = settings.Pages.Basic.quickExportPath || "浏览器默认下载目录";
@@ -678,6 +1277,7 @@ async function handleBoardAction(action: string, subjectId?: string): Promise<vo
         showToast("系统虚拟键盘只能在桌面应用中使用");
         break;
       }
+      focusEditorAtSelection(document.querySelector<HTMLElement>("#rich-editor"));
       try {
         await invoke("open_onscreen_keyboard");
       } catch (error) {
@@ -706,13 +1306,17 @@ async function openEditor(subjectId?: string): Promise<void> {
 }
 
 async function openSubjectEditor(subjectId: string | undefined, expiredOnly: boolean): Promise<void> {
+  if (expiredOnly) {
+    showToast("过期作业不可编辑");
+    return;
+  }
   const subject = settings.Pages.Subjects.items.find((item) => item.Id === subjectId);
   if (!subject) {
     showToast("请先在设置中添加一个科目");
     return;
   }
   if (isTauri()) {
-    await openPopup("editor", subject.Id, expiredOnly);
+    await openPopup("editor", subject.Id, false);
     return;
   }
   subjectPickerOpen = false;
@@ -723,7 +1327,7 @@ async function openSubjectEditor(subjectId: string | undefined, expiredOnly: boo
   ));
   renderBoard();
   editorInitialState = readEditorState();
-  document.querySelector<HTMLElement>(".homework-entry-content")?.focus();
+  focusEditorAtEnd();
 }
 
 function readEditorState(): string {
@@ -804,14 +1408,14 @@ async function saveEditor(): Promise<void> {
   editingRecords.forEach((item) => delete updated[item.Id]);
   nextRecords.forEach((item) => (updated[item.Id] = item));
   const previousHomework = homework;
-  const previousUndoSnapshot = undoSnapshot;
-  undoSnapshot = structuredClone(latestHomework);
+  const undoHistoryBefore = [...undoHistory];
+  pushUndoSnapshot(latestHomework);
   homework = updated;
   try {
     await saveHomework();
   } catch (error) {
     homework = previousHomework;
-    undoSnapshot = previousUndoSnapshot;
+    undoHistory = undoHistoryBefore;
     throw error;
   }
   if (viewMode === "editor") {
@@ -835,7 +1439,8 @@ async function deleteEditor(): Promise<void> {
 
   const latestHomework = (await readFile<Record<string, HomeworkItem>>("Homework.json", HOMEWORK_KEY)) ?? {};
   const previousHomework = homework;
-  undoSnapshot = structuredClone(latestHomework);
+  const undoHistoryBefore = [...undoHistory];
+  pushUndoSnapshot(latestHomework);
   const removedIds = new Set(editingRecords.map((item) => item.Id));
   homework = Object.fromEntries(Object.entries(latestHomework).filter(([id]) => !removedIds.has(id)));
   try {
@@ -851,7 +1456,7 @@ async function deleteEditor(): Promise<void> {
     showToast("作业已删除，可以点击撤销恢复");
   } catch (error) {
     homework = previousHomework;
-    undoSnapshot = null;
+    undoHistory = undoHistoryBefore;
     throw error;
   }
 }
@@ -991,6 +1596,20 @@ function getHomeworkContent(line: HTMLElement): HTMLElement {
   return content;
 }
 
+function focusEditorAtEnd(): void {
+  const contents = root?.querySelectorAll<HTMLElement>(".homework-entry-content");
+  const content = contents?.[contents.length - 1];
+  if (!content) return;
+  content.focus();
+  const selection = window.getSelection();
+  if (!selection) return;
+  const range = document.createRange();
+  range.selectNodeContents(content);
+  range.collapse(false);
+  selection.removeAllRanges();
+  selection.addRange(range);
+}
+
 function focusEditorAtSelection(editor: HTMLElement | null): HTMLElement | null {
   const line = getActiveEditorLine(editor);
   if (!line) return null;
@@ -1123,7 +1742,7 @@ function attachBoardEvents(): void {
         void cancelEditor().catch((error: unknown) => showToast(`关闭作业窗口失败：${String(error)}`));
         return;
       }
-      void handleBoardAction(button.dataset.action ?? "", button.dataset.id).catch((error: unknown) => {
+      void handleBoardAction(button.dataset.action ?? "", button.dataset.id, button.dataset.date).catch((error: unknown) => {
         showToast(`操作失败：${String(error)}`);
       });
     });
@@ -1136,8 +1755,8 @@ function attachBoardEvents(): void {
   });
   root?.querySelectorAll<HTMLButtonElement>("[data-subject-card]").forEach((card) => {
     card.addEventListener("click", () => {
-      if (locked) {
-        void openSubjectEditor(card.dataset.subjectCard, viewingExpired).catch((error: unknown) => {
+      if (locked && !viewingExpired) {
+        void openSubjectEditor(card.dataset.subjectCard, false).catch((error: unknown) => {
           showToast(`打开作业窗口失败：${String(error)}`);
         });
       }
@@ -1147,10 +1766,20 @@ function attachBoardEvents(): void {
 }
 
 function attachSettingsEvents(): void {
-  root?.querySelectorAll<HTMLButtonElement>("[data-page]").forEach((button) => {
+  root?.querySelectorAll<HTMLButtonElement>(".settings-nav-item[data-page]").forEach((button) => {
     button.addEventListener("click", () => {
       const page = button.dataset.page;
-      settingsPage = page === "Appearance" || page === "Subjects" || page === "Templates" || page === "Tags" || page === "Updates" || page === "About" ? page : "Basic";
+      const validPages: SettingsPage[] = [
+        "Basic",
+        "Appearance",
+        "Subjects",
+        "Templates",
+        "Tags",
+        "Experimental",
+        "Updates",
+        "About",
+      ];
+      settingsPage = validPages.includes(page as SettingsPage) ? page as SettingsPage : "Basic";
       renderSettings();
     });
   });
@@ -1178,6 +1807,43 @@ function attachSettingsEvents(): void {
         void toggleAutostart();
       } else if (action === "toggle-hide-due") {
         void toggleHideDueDate();
+      } else if (action === "toggle-homework-count") {
+        void toggleHomeworkCount();
+      } else if (action === "toggle-compact-mode") {
+        void toggleCompactMode();
+      } else if (action === "toggle-auto-font") {
+        void toggleAutoFontSizeSetting();
+      } else if (action === "toggle-window-corners") {
+        void toggleWindowCorners();
+      } else if (action === "choose-export-path") {
+        void chooseQuickExportPath();
+      } else if (action === "toggle-web-share") {
+        void toggleWebShare();
+      } else if (action === "copy-web-share-url") {
+        void (async () => {
+          const url = webShareStatus?.publicUrl;
+          if (!url) return;
+          const copied = await copyTextToClipboard(url);
+          showToast(copied ? "访问地址已复制" : "复制失败，请手动选择地址复制");
+        })();
+      } else if (action === "open-web-share-url") {
+        const url = webShareStatus?.publicUrl;
+        if (url) {
+          void openUrl(url).catch((error: unknown) => showToast(`打开网页失败：${String(error)}`));
+        }
+      } else if (action === "retry-web-share") {
+        webShareStatus = {
+          enabled: true,
+          phase: "starting",
+          publicUrl: "",
+          localUrl: "",
+          message: "正在重新启动网页查看…",
+        };
+        renderSettings();
+        void emit("web-share-retry").catch((error: unknown) => showToast(`重试失败：${String(error)}`));
+      } else if (action === "open-cloudflared-download") {
+        void openUrl("https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/")
+          .catch((error: unknown) => showToast(`打开下载页面失败：${String(error)}`));
       } else if (action === "toggle-auto-update") {
         void toggleAutoCheckUpdates();
       } else if (action === "toggle-prerelease") {
@@ -1221,6 +1887,8 @@ function attachSettingsEvents(): void {
         void deleteSubject(button.dataset.id ?? "");
       } else if (action === "delete-template") {
         void deleteTemplate(button.dataset.scope ?? "", button.dataset.id ?? "", Number(button.dataset.index));
+      } else if (action === "delete-quick-phrase") {
+        void deleteQuickPhrase(Number(button.dataset.index));
       } else if (action === "delete-tag") {
         void deleteTag(button.dataset.id ?? "");
       }
@@ -1252,6 +1920,11 @@ function attachSettingsEvents(): void {
       );
     });
   });
+  root?.querySelector<HTMLFormElement>("[data-quick-phrase-form]")?.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const form = event.currentTarget as HTMLFormElement;
+    void addQuickPhrase(form.querySelector<HTMLInputElement>("input")?.value ?? "");
+  });
   root?.querySelectorAll<HTMLInputElement>("[data-setting]").forEach((input) => {
     input.addEventListener("change", () => void updateSetting(input));
     if (input.type === "range") {
@@ -1264,6 +1937,220 @@ function attachSettingsEvents(): void {
   root?.querySelector<HTMLInputElement>("[data-onboarding-license]")?.addEventListener("change", (event) => {
     onboardingLicenseAccepted = (event.currentTarget as HTMLInputElement).checked;
     renderSettings();
+  });
+  root?.querySelectorAll<HTMLButtonElement>("[data-reorder-handle]").forEach(bindReorderHandle);
+}
+
+function getReorderArray(kind: string, subjectId: string): unknown[] | null {
+  switch (kind) {
+    case "subjects":
+      return settings.Pages.Subjects.items;
+    case "templates-common":
+      return settings.Pages.Templates.Common;
+    case "templates-subject":
+      return settings.Pages.Templates.BySubject[subjectId] ?? null;
+    case "quick-phrases":
+      return settings.Pages.QuickPhrases.items;
+    case "tags":
+      return settings.Pages.Tags.items;
+    default:
+      return null;
+  }
+}
+
+function setReorderArray(kind: string, subjectId: string, items: unknown[]): void {
+  switch (kind) {
+    case "subjects":
+      settings.Pages.Subjects.items = items as Subject[];
+      break;
+    case "templates-common":
+      settings.Pages.Templates.Common = items as string[];
+      break;
+    case "templates-subject":
+      settings.Pages.Templates.BySubject[subjectId] = items as string[];
+      break;
+    case "quick-phrases":
+      settings.Pages.QuickPhrases.items = items as string[];
+      break;
+    case "tags":
+      settings.Pages.Tags.items = items as HomeworkTag[];
+      break;
+  }
+}
+
+async function reorderSettingsList(kind: string, subjectId: string, from: number, to: number, after: boolean): Promise<void> {
+  const items = getReorderArray(kind, subjectId);
+  if (!items || !Number.isInteger(from) || !Number.isInteger(to)) return;
+  if (from < 0 || from >= items.length || to < 0 || to >= items.length || from === to) return;
+  const previous = items;
+  const next = [...items];
+  const [moved] = next.splice(from, 1);
+  if (moved === undefined) return;
+  const targetIndex = from < to ? to - 1 : to;
+  const insertIndex = Math.max(0, Math.min(next.length, targetIndex + (after ? 1 : 0)));
+  next.splice(insertIndex, 0, moved);
+  setReorderArray(kind, subjectId, next);
+  try {
+    await saveSettings();
+    renderSettings();
+  } catch (error) {
+    setReorderArray(kind, subjectId, previous);
+    renderSettings();
+    showToast(`调整顺序失败：${String(error)}`);
+  }
+}
+
+function bindReorderHandle(handle: HTMLButtonElement): void {
+  handle.addEventListener("pointerdown", (event) => {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    const item = handle.closest<HTMLElement>("[data-reorder-item]");
+    const list = handle.closest<HTMLElement>("[data-reorder-list]");
+    if (!item || !list || activeReorder) return;
+    const kind = list.dataset.reorderList ?? "";
+    if (!kind) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const subjectId = list.dataset.subjectId ?? "";
+    const itemRect = item.getBoundingClientRect();
+    const offsetX = event.clientX - itemRect.left;
+    const offsetY = event.clientY - itemRect.top;
+    const state: ReorderDragState = {
+      pointerId: event.pointerId,
+      item,
+      list,
+      startX: event.clientX,
+      startY: event.clientY,
+      lastX: event.clientX,
+      lastY: event.clientY,
+      offsetX,
+      offsetY,
+      started: false,
+      ghost: null,
+      target: null,
+      after: false,
+      scrollFrame: 0,
+    };
+    activeReorder = state;
+    try {
+      handle.setPointerCapture(event.pointerId);
+    } catch {
+      // Window-level pointer listeners still handle the drag.
+    }
+    let scrollContainer: HTMLElement | null = null;
+    const clearTarget = (): void => {
+      if (state.target) {
+        state.target.classList.remove("drop-before", "drop-after");
+      }
+      state.target = null;
+      state.after = false;
+    };
+    const updateTarget = (clientX: number, clientY: number): void => {
+      const element = document.elementFromPoint(clientX, clientY);
+      const target = element?.closest<HTMLElement>("[data-reorder-item]") ?? null;
+      if (!target || target === state.item || !state.list.contains(target)) {
+        clearTarget();
+        return;
+      }
+      const rect = target.getBoundingClientRect();
+      const after = clientY > rect.top + rect.height / 2;
+      if (state.target === target && state.after === after) return;
+      clearTarget();
+      state.target = target;
+      state.after = after;
+      target.classList.add(after ? "drop-after" : "drop-before");
+    };
+    const stopAutoScroll = (): void => {
+      if (state.scrollFrame) {
+        cancelAnimationFrame(state.scrollFrame);
+        state.scrollFrame = 0;
+      }
+    };
+    const autoScroll = (): void => {
+      if (activeReorder !== state || !state.started) {
+        state.scrollFrame = 0;
+        return;
+      }
+      if (scrollContainer) {
+        const rect = scrollContainer.getBoundingClientRect();
+        const edge = 34;
+        let delta = 0;
+        if (state.lastY < rect.top + edge) delta = -Math.ceil((rect.top + edge - state.lastY) / 4);
+        else if (state.lastY > rect.bottom - edge) delta = Math.ceil((state.lastY - (rect.bottom - edge)) / 4);
+        if (delta) {
+          const previousTop = scrollContainer.scrollTop;
+          scrollContainer.scrollTop += Math.max(-14, Math.min(14, delta));
+          if (scrollContainer.scrollTop !== previousTop) updateTarget(state.lastX, state.lastY);
+        }
+      }
+      state.scrollFrame = requestAnimationFrame(autoScroll);
+    };
+    const startDragging = (): void => {
+      state.started = true;
+      item.classList.add("is-reorder-dragging");
+      list.classList.add("is-reordering");
+      scrollContainer = list.closest<HTMLElement>(".settings-content");
+      const ghost = item.cloneNode(true) as HTMLElement;
+      ghost.classList.remove("is-reorder-dragging", "drop-before", "drop-after");
+      ghost.classList.add("reorder-ghost");
+      ghost.removeAttribute("data-reorder-item");
+      ghost.querySelectorAll("[id]").forEach((element) => element.removeAttribute("id"));
+      ghost.style.width = `${itemRect.width}px`;
+      ghost.style.height = `${itemRect.height}px`;
+      ghost.style.transform = `translate(${itemRect.left}px, ${itemRect.top}px)`;
+      document.body.append(ghost);
+      state.ghost = ghost;
+      state.scrollFrame = requestAnimationFrame(autoScroll);
+    };
+    const onPointerMove = (moveEvent: PointerEvent): void => {
+      if (activeReorder !== state || moveEvent.pointerId !== state.pointerId) return;
+      state.lastX = moveEvent.clientX;
+      state.lastY = moveEvent.clientY;
+      if (!state.started) {
+        if (Math.hypot(moveEvent.clientX - state.startX, moveEvent.clientY - state.startY) < 4) return;
+        startDragging();
+      }
+      if (state.ghost) {
+        state.ghost.style.transform = `translate(${moveEvent.clientX - state.offsetX}px, ${moveEvent.clientY - state.offsetY}px)`;
+      }
+      updateTarget(moveEvent.clientX, moveEvent.clientY);
+    };
+    const cleanup = (): void => {
+      activeReorder = null;
+      window.removeEventListener("pointermove", onPointerMove);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerCancel);
+      stopAutoScroll();
+      try {
+        handle.releasePointerCapture(state.pointerId);
+      } catch {
+        // Pointer capture may already have been released.
+      }
+      item.classList.remove("is-reorder-dragging");
+      list.classList.remove("is-reordering");
+      state.ghost?.remove();
+      state.ghost = null;
+      clearTarget();
+    };
+    const onPointerUp = (upEvent: PointerEvent): void => {
+      if (upEvent.pointerId !== state.pointerId) return;
+      const shouldCommit = state.started && Boolean(state.target);
+      const from = Number(item.dataset.reorderIndex);
+      const to = Number(state.target?.dataset.reorderIndex);
+      const after = state.after;
+      cleanup();
+      if (shouldCommit && Number.isInteger(from) && Number.isInteger(to) && from !== to) {
+        void reorderSettingsList(kind, subjectId, from, to, after).catch((error: unknown) => {
+          showToast(`调整顺序失败：${String(error)}`);
+        });
+      }
+    };
+    const onPointerCancel = (cancelEvent: PointerEvent): void => {
+      if (cancelEvent.pointerId !== state.pointerId) return;
+      cleanup();
+    };
+    window.addEventListener("pointermove", onPointerMove);
+    window.addEventListener("pointerup", onPointerUp);
+    window.addEventListener("pointercancel", onPointerCancel);
   });
 }
 
@@ -1317,6 +2204,134 @@ async function toggleHideDueDate(): Promise<void> {
   }
 }
 
+async function toggleHomeworkCount(): Promise<void> {
+  const previous = settings.Pages.Basic.hideHomeworkCount;
+  settings.Pages.Basic.hideHomeworkCount = !previous;
+  try {
+    await saveSettings();
+    renderSettings();
+  } catch (error) {
+    settings.Pages.Basic.hideHomeworkCount = previous;
+    renderSettings();
+    showToast(`保存设置失败：${String(error)}`);
+  }
+}
+
+async function chooseQuickExportPath(): Promise<void> {
+  if (!isTauri()) {
+    showToast("请在应用内选择快捷导出文件夹");
+    return;
+  }
+  try {
+    const selected = await open({
+      directory: true,
+      multiple: false,
+      title: "选择快捷导出图片保存位置",
+      defaultPath: settings.Pages.Basic.quickExportPath || undefined,
+    });
+    if (typeof selected !== "string" || !selected) return;
+    settings.Pages.Basic.quickExportPath = selected;
+    await saveSettings();
+    renderSettings();
+    showToast("快捷导出位置已更新");
+  } catch (error) {
+    showToast(`选择文件夹失败：${String(error)}`);
+  }
+}
+
+async function toggleCompactMode(): Promise<void> {
+  const previous = settings.Pages.Basic.compactMode;
+  settings.Pages.Basic.compactMode = !previous;
+  try {
+    await saveSettings();
+    renderSettings();
+  } catch (error) {
+    settings.Pages.Basic.compactMode = previous;
+    renderSettings();
+    showToast(`保存设置失败：${String(error)}`);
+  }
+}
+
+async function toggleAutoFontSizeSetting(): Promise<void> {
+  const previous = settings.Pages.Basic.autoFontSize;
+  settings.Pages.Basic.autoFontSize = !previous;
+  try {
+    await saveSettings();
+    renderSettings();
+  } catch (error) {
+    settings.Pages.Basic.autoFontSize = previous;
+    renderSettings();
+    showToast(`保存设置失败：${String(error)}`);
+  }
+}
+
+function syncAutoFontControls(enabled: boolean): void {
+  const shell = root?.querySelector<HTMLElement>(".app-shell");
+  shell?.classList.toggle("auto-font-enabled", enabled);
+  root?.querySelectorAll<HTMLButtonElement>(".auto-font-toggle").forEach((button) => {
+    button.setAttribute("aria-pressed", String(enabled));
+  });
+}
+
+async function toggleAutoFontSizeFromFooter(): Promise<void> {
+  const previous = settings.Pages.Basic.autoFontSize;
+  const next = !previous;
+  settings.Pages.Basic.autoFontSize = next;
+  syncAutoFontControls(next);
+  applyBoardLayout();
+  try {
+    await saveSettings();
+  } catch (error) {
+    settings.Pages.Basic.autoFontSize = previous;
+    syncAutoFontControls(previous);
+    applyBoardLayout();
+    showToast(`保存设置失败：${String(error)}`);
+  }
+}
+
+async function toggleWindowCorners(): Promise<void> {
+  const previous = settings.Pages.Basic.disableWindowCorners;
+  settings.Pages.Basic.disableWindowCorners = !previous;
+  try {
+    await saveSettings();
+    renderSettings();
+  } catch (error) {
+    settings.Pages.Basic.disableWindowCorners = previous;
+    renderSettings();
+    showToast(`保存设置失败：${String(error)}`);
+  }
+}
+
+async function toggleWebShare(): Promise<void> {
+  if (!isTauri()) {
+    showToast("网页查看仅在桌面应用内可用");
+    return;
+  }
+  const previous = settings.Pages.Basic.webShare;
+  const previousStatus = webShareStatus;
+  const next = !previous;
+  settings.Pages.Basic.webShare = next;
+  webShareStatus = next
+    ? {
+        enabled: true,
+        phase: "starting",
+        publicUrl: "",
+        localUrl: "",
+        message: "正在启动网页查看…",
+      }
+    : { enabled: false, phase: "stopped", publicUrl: "", localUrl: "", message: "" };
+  try {
+    await saveSettings();
+    renderSettings();
+    if (next) showToast("正在启动网页查看…");
+  } catch (error) {
+    settings.Pages.Basic.webShare = previous;
+    webShareStatus = previousStatus;
+    renderSettings();
+    showToast(`保存设置失败：${String(error)}`);
+  }
+}
+
 async function toggleAutoCheckUpdates(): Promise<void> {
   const previous = settings.Pages.Basic.autoCheckUpdates;
   settings.Pages.Basic.autoCheckUpdates = !previous;
@@ -1350,21 +2365,6 @@ async function updateSetting(input: HTMLInputElement): Promise<void> {
   const field = input.dataset.setting;
   if (field === "windowTitle") settings.Pages.Basic.windowTitle = input.value.trim() || "作业";
   if (field === "quickExportPath") settings.Pages.Basic.quickExportPath = input.value.trim();
-  if (field === "keypadFields") {
-    const previous = [...settings.Pages.Templates.Keypad];
-    settings.Pages.Templates.Keypad = normalizeKeypadFields(
-      Array.from(input.value.replace(/\s/g, "")),
-    );
-    input.value = settings.Pages.Templates.Keypad.join("");
-    try {
-      await saveSettings();
-    } catch (error) {
-      settings.Pages.Templates.Keypad = previous;
-      input.value = previous.join("");
-      showToast(`保存设置失败：${String(error)}`);
-    }
-    return;
-  }
   try {
     await saveSettings();
     if (field === "windowTitle") renderSettings();
@@ -1479,6 +2479,48 @@ async function deleteTemplate(scope: string, subjectId: string, index: number): 
   }
 }
 
+async function addQuickPhrase(value: string): Promise<void> {
+  const phrase = value.trim();
+  if (!phrase) {
+    showToast("请输入快捷短语");
+    return;
+  }
+  const key = phrase.toLocaleLowerCase();
+  if (settings.Pages.QuickPhrases.items.some((item) => item.toLocaleLowerCase() === key)) {
+    showToast("这个快捷短语已经存在");
+    return;
+  }
+  settings.Pages.QuickPhrases.items.push(phrase);
+  try {
+    await saveSettings();
+    renderSettings();
+    root?.querySelector<HTMLInputElement>("[data-quick-phrase-form] input")?.focus();
+  } catch (error) {
+    settings.Pages.QuickPhrases.items.pop();
+    showToast(`添加快捷短语失败：${String(error)}`);
+  }
+}
+
+async function deleteQuickPhrase(index: number): Promise<void> {
+  const list = settings.Pages.QuickPhrases.items;
+  if (!Number.isInteger(index) || index < 0 || index >= list.length) return;
+  const phrase = list[index];
+  if (!await confirmAction(`确定删除快捷短语“${phrase}”吗？`, {
+    title: "删除快捷短语",
+    danger: true,
+  })) return;
+  const previous = [...list];
+  settings.Pages.QuickPhrases.items = list.filter((_, itemIndex) => itemIndex !== index);
+  try {
+    await saveSettings();
+    renderSettings();
+  } catch (error) {
+    settings.Pages.QuickPhrases.items = previous;
+    renderSettings();
+    showToast(`删除快捷短语失败：${String(error)}`);
+  }
+}
+
 async function addTag(value: string, color: string): Promise<void> {
   const name = value.trim();
   if (!name) {
@@ -1578,9 +2620,10 @@ async function deleteSubject(id: string): Promise<void> {
 async function applyWindowSettings(): Promise<void> {
   if (!isTauri()) return;
   const currentWindow = getCurrentWindow();
-  await currentWindow.setAlwaysOnBottom(true);
+  await currentWindow.setAlwaysOnBottom(!windowMaximized);
   await currentWindow.setSkipTaskbar(!windowMaximized);
   await currentWindow.setResizable(windowMaximized || !locked);
+  await invoke("set_window_rounded", { rounded: !settings.Pages.Basic.disableWindowCorners });
 }
 
 type WindowGeometry = { x: number; y: number; width: number; height: number };
@@ -1642,6 +2685,7 @@ async function toggleMaximizeWindow(): Promise<void> {
       await currentWindow.setAlwaysOnBottom(true);
     } else {
       restoreGeometry = await readWindowGeometry();
+      await currentWindow.setAlwaysOnBottom(false);
       await currentWindow.setSkipTaskbar(false);
       await currentWindow.setResizable(true);
       await currentWindow.maximize();
@@ -1668,6 +2712,59 @@ async function toggleMaximizeWindow(): Promise<void> {
   }
 }
 
+function scheduleWebShareSnapshotUpdate(): void {
+  if (!isTauri() || viewMode !== null) return;
+  if (!settings.Pages.Basic.webShare) return;
+  window.clearTimeout(webShareSnapshotTimer);
+  webShareSnapshotTimer = window.setTimeout(() => {
+    if (!isTauri() || !settings.Pages.Basic.webShare) return;
+    try {
+      const svg = serializeBoardSvg(settings, homework, {
+        viewingExpired,
+        selectedExpiredDate,
+        showTodayOnly: true,
+      });
+      void invoke("update_web_share_snapshot", {
+        svg,
+        title: settings.Pages.Basic.windowTitle,
+      }).catch((error: unknown) => console.error("更新网页查看内容失败", error));
+    } catch (error) {
+      console.error("生成网页查看内容失败", error);
+    }
+  }, 250);
+}
+
+function syncWebShare(force = false): void {
+  if (!isTauri() || viewMode !== null) return;
+  webShareSyncChain = webShareSyncChain.then(async () => {
+    try {
+      if (!settings.Pages.Basic.webShare) {
+        await invoke("stop_web_share");
+        return;
+      }
+      let svg = "";
+      try {
+        svg = serializeBoardSvg(settings, homework, {
+          viewingExpired,
+          selectedExpiredDate,
+          showTodayOnly: true,
+        });
+      } catch (error) {
+        console.error("生成网页查看内容失败", error);
+        return;
+      }
+      if (!svg) return;
+      await invoke<WebShareStatus>("start_web_share", {
+        svg,
+        title: settings.Pages.Basic.windowTitle,
+        force: force ? true : null,
+      });
+    } catch (error) {
+      console.error("同步网页查看失败", error);
+    }
+  });
+}
+
 function openWeChatInBrowser(): void {
   const link = document.createElement("a");
   link.href = WECHAT_FILE_TRANSFER_URL;
@@ -1681,31 +2778,31 @@ function openWeChatInBrowser(): void {
 async function shareBoardWithWeChat(): Promise<void> {
   if (sharingImage) return;
   sharingImage = true;
-  shareStatusMessage = "正在准备并复制作业图片…";
-  shareStatusIsError = false;
   renderExportWindow();
+  showToast("正在准备并复制作业图片…");
+  let message = "";
   try {
     if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
       throw new Error("当前环境不支持复制图片到剪贴板");
     }
     if (!isTauri()) openWeChatInBrowser();
-    const imageBlob = await createBoardPngBlob(settings, homework, viewingExpired);
+    const imageBlob = await createBoardPngBlob(settings, homework, viewingExpired, selectedExpiredDate);
     await navigator.clipboard.write([
       new ClipboardItem({ "image/png": imageBlob }),
     ]);
     if (isTauri()) await openUrl(WECHAT_FILE_TRANSFER_URL);
-    shareStatusMessage = "作业图片已复制到剪贴板，微信文件传输助手已打开。";
+    message = "作业图片已复制到剪贴板，微信文件传输助手已打开。";
   } catch (error) {
-    shareStatusMessage = `分享失败：${String(error)}`;
-    shareStatusIsError = true;
+    message = `分享失败：${String(error)}`;
   } finally {
     sharingImage = false;
     renderExportWindow();
   }
+  if (message) showToast(message);
 }
 
 async function saveBoardImage(targetPath?: string): Promise<string> {
-  const image = new Uint8Array(await (await createBoardPngBlob(settings, homework, viewingExpired)).arrayBuffer());
+  const image = new Uint8Array(await (await createBoardPngBlob(settings, homework, viewingExpired, selectedExpiredDate)).arrayBuffer());
   return invoke<string>("save_export_image", {
     image: Array.from(image),
     configuredPath: settings.Pages.Basic.quickExportPath,
@@ -1725,62 +2822,64 @@ function exportFileName(): string {
 async function exportBoardToQuickPath(): Promise<void> {
   if (exportingImage) return;
   exportingImage = true;
-  exportStatusMessage = "正在保存作业图片…";
-  exportStatusIsError = false;
   renderExportWindow();
+  showToast("正在保存作业图片…");
+  let message = "";
   try {
     if (isTauri()) {
       const savedPath = await saveBoardImage();
       resolvedQuickExportPath = await invoke<string>("get_quick_export_path", {
         configuredPath: settings.Pages.Basic.quickExportPath,
       });
-      exportStatusMessage = `已保存到：${savedPath}`;
+      message = `已保存到：${savedPath}`;
     } else {
       await downloadBoardImage();
-      exportStatusMessage = "作业图片已下载到浏览器的默认下载位置。";
+      message = "作业图片已下载到浏览器的默认下载位置。";
     }
   } catch (error) {
-    exportStatusMessage = `快捷导出失败：${String(error)}`;
-    exportStatusIsError = true;
+    message = `快捷导出失败：${String(error)}`;
   } finally {
     exportingImage = false;
     renderExportWindow();
   }
+  if (message) showToast(message);
 }
 
 async function exportBoardToCustomPath(): Promise<void> {
   if (exportingImage) return;
   exportingImage = true;
-  exportStatusMessage = "请选择作业图片的保存位置。";
-  exportStatusIsError = false;
   renderExportWindow();
+  showToast("请选择作业图片的保存位置。");
+  let message = "";
   try {
     if (!isTauri()) {
       await downloadBoardImage();
-      exportStatusMessage = "浏览器不支持应用内保存窗口，作业图片已下载到默认下载位置。";
-      return;
+      message = "浏览器不支持应用内保存窗口，作业图片已下载到默认下载位置。";
+    } else {
+      const targetPath = await save({
+        defaultPath: exportFileName(),
+        filters: [{ name: "PNG 图片", extensions: ["png"] }],
+      });
+      if (!targetPath) {
+        message = "已取消保存。";
+      } else {
+        const savedPath = await saveBoardImage(targetPath);
+        message = `已保存到：${savedPath}`;
+      }
     }
-    const targetPath = await save({
-      defaultPath: exportFileName(),
-      filters: [{ name: "PNG 图片", extensions: ["png"] }],
-    });
-    if (!targetPath) {
-      exportStatusMessage = "已取消保存。";
-      return;
-    }
-    const savedPath = await saveBoardImage(targetPath);
-    exportStatusMessage = `已保存到：${savedPath}`;
   } catch (error) {
-    exportStatusMessage = `手动导出失败：${String(error)}`;
-    exportStatusIsError = true;
+    message = `手动导出失败：${String(error)}`;
   } finally {
     exportingImage = false;
     renderExportWindow();
   }
+  if (message) showToast(message);
 }
 
 async function downloadBoardImage(): Promise<void> {
-  const imageUrl = URL.createObjectURL(await createBoardPngBlob(settings, homework, viewingExpired));
+  const imageUrl = URL.createObjectURL(
+    await createBoardPngBlob(settings, homework, viewingExpired, selectedExpiredDate),
+  );
   try {
     const link = document.createElement("a");
     link.href = imageUrl;
@@ -1816,6 +2915,12 @@ async function initialize(): Promise<void> {
       || loadedSettings.Pages?.Basic?.contentScale !== settings.Pages.Basic.contentScale
       || loadedSettings?.Pages?.Basic?.boardOpacity === undefined
       || loadedSettings?.Pages?.Basic?.hideDueDate === undefined
+      || loadedSettings?.Pages?.Basic?.hideHomeworkCount === undefined
+      || loadedSettings?.Pages?.Basic?.compactMode === undefined
+      || loadedSettings?.Pages?.Basic?.autoFontSize === undefined
+      || (loadedSettings !== null && "minCardWidth" in (loadedSettings.Pages?.Basic ?? {}))
+      || loadedSettings?.Pages?.Basic?.disableWindowCorners === undefined
+      || loadedSettings?.Pages?.Basic?.webShare === undefined
       || loadedSettings?.Pages?.Basic?.autoCheckUpdates === undefined
       || loadedSettings?.Pages?.Basic?.includePrerelease === undefined
       || loadedSettings?.Pages?.Basic?.onboardingCompleted === undefined
@@ -1825,7 +2930,9 @@ async function initialize(): Promise<void> {
       || (loadedSettings !== null && "opacity" in (loadedSettings.Pages?.Basic ?? {}))
       || loadedSettings?.Pages?.Tags?.items === undefined
       || loadedSettings?.Pages?.Templates === undefined
-      || (loadedSettings?.Pages?.Templates !== undefined && !Array.isArray(loadedSettings.Pages.Templates.Keypad))
+      || (loadedSettings?.Pages?.Templates !== undefined && "Keypad" in loadedSettings.Pages.Templates)
+      || loadedSettings?.Pages?.QuickPhrases?.items === undefined
+      || loadedSettings?.Pages?.QuickPhrases?.initialized !== true
       || hasLegacyQuickFields
     ) {
       await saveSettings();
@@ -1839,20 +2946,31 @@ async function initialize(): Promise<void> {
     if (viewMode === "editor") {
       editingSubjectId = search.get("subjectId");
       editingExpiredOnly = search.get("expiredOnly") === "true";
+      if (editingExpiredOnly) {
+        throw new Error("过期作业不可编辑，请从作业板查看。");
+      }
       if (!editingSubjectId || !settings.Pages.Subjects.items.some((subject) => subject.Id === editingSubjectId)) {
         throw new Error("打开的作业科目不存在，请从作业板重新打开。");
       }
       editingRecords = Object.values(homework).filter((item) => (
-        item.SubjectId === editingSubjectId && isHomeworkExpired(item) === editingExpiredOnly
+        item.SubjectId === editingSubjectId && isHomeworkExpired(item) === false
       ));
-      if (editingRecords.length === 0 && editingExpiredOnly) {
-        throw new Error("该科目已没有可编辑的过期作业，请关闭此窗口并刷新作业板。");
-      }
       root!.innerHTML = renderEditor(true);
       attachBoardEvents();
       editorInitialState = readEditorState();
-      document.querySelector<HTMLElement>(".homework-entry-content")?.focus();
+      focusEditorAtEnd();
     } else if (viewMode === "settings") {
+      if (isTauri()) {
+        try {
+          await listen<WebShareStatus>("web-share-status", (event) => {
+            webShareStatus = event.payload;
+            if (settingsPage === "Experimental") renderSettings();
+          });
+          webShareStatus = await invoke<WebShareStatus>("get_web_share_status");
+        } catch (error) {
+          console.error("读取网页查看状态失败", error);
+        }
+      }
       renderSettings();
       if (isTauri()) {
         try {
@@ -1865,20 +2983,22 @@ async function initialize(): Promise<void> {
     } else if (viewMode === "export") {
       renderExportWindow();
       if (isTauri()) {
+        let quickPathError = "";
         try {
           resolvedQuickExportPath = await invoke<string>("get_quick_export_path", {
             configuredPath: settings.Pages.Basic.quickExportPath,
           });
         } catch (error) {
-          exportStatusMessage = `读取快捷导出路径失败：${String(error)}`;
-          exportStatusIsError = true;
+          quickPathError = `读取快捷导出路径失败：${String(error)}`;
         }
         renderExportWindow();
+        if (quickPathError) showToast(quickPathError);
       } else {
         resolvedQuickExportPath = settings.Pages.Basic.quickExportPath || "浏览器默认下载目录";
         renderExportWindow();
       }
     } else {
+      bindExpiredViewActivity();
       if (onboardingActive) {
         renderSettings();
         if (isTauri()) {
@@ -1901,6 +3021,10 @@ async function initialize(): Promise<void> {
           showToast(`启动时检查更新失败：${String(error)}`);
         });
       }
+      syncWebShare();
+      window.setInterval(() => {
+        if (settings.Pages.Basic.webShare) scheduleWebShareSnapshotUpdate();
+      }, 60_000);
     }
   } catch (error) {
     if (root) {
@@ -1968,14 +3092,23 @@ async function listenForPopupUpdates(): Promise<void> {
   if (!isTauri()) return;
   try {
     await listen("homework-changed", async () => {
-      homework = (await readFile<Record<string, HomeworkItem>>("Homework.json", HOMEWORK_KEY)) ?? {};
+      const nextHomework = (await readFile<Record<string, HomeworkItem>>("Homework.json", HOMEWORK_KEY)) ?? {};
+      if (JSON.stringify(nextHomework) !== JSON.stringify(homework)) {
+        pushUndoSnapshot(homework);
+      }
+      homework = nextHomework;
       renderBoard();
+      if (settings.Pages.Basic.webShare) syncWebShare();
     });
     await listen("settings-changed", async () => {
       settings = normalizeSettings(await readFile<Partial<Settings>>("Settings.json", SETTINGS_KEY));
       applyTheme();
       await applyWindowSettings();
       renderBoard();
+      syncWebShare();
+    });
+    await listen("web-share-retry", () => {
+      if (settings.Pages.Basic.webShare) syncWebShare(true);
     });
   } catch (error) {
     showToast(`无法同步弹出窗口的更改：${String(error)}`);

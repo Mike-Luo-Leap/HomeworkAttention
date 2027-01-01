@@ -1,6 +1,6 @@
 import { isHomeworkExpired } from "./homework-domain";
 import { DEFAULT_TAG_COLOR } from "./settings-model";
-import type { HomeworkItem, HomeworkTag, Settings } from "./types";
+import type { HomeworkItem, HomeworkTag, Settings, Subject } from "./types";
 import { htmlEscape } from "./ui";
 import { sanitizeRichHtml } from "./rich-text";
 
@@ -8,8 +8,9 @@ export async function createBoardPngBlob(
   settings: Settings,
   homework: Record<string, HomeworkItem>,
   viewingExpired: boolean,
+  selectedExpiredDate?: string,
 ): Promise<Blob> {
-  const svg = new Blob([serializeBoardSvg(settings, homework, viewingExpired)], {
+  const svg = new Blob([serializeBoardSvg(settings, homework, { viewingExpired, selectedExpiredDate })], {
     type: "image/svg+xml;charset=utf-8",
   });
   const imageUrl = URL.createObjectURL(svg);
@@ -35,17 +36,26 @@ export async function createBoardPngBlob(
   }
 }
 
-function serializeBoardSvg(
+function formatTitleDate(date = new Date()): string {
+  const weekday = ["日", "一", "二", "三", "四", "五", "六"][date.getDay()];
+  return `${date.getMonth() + 1}/${date.getDate()} 周${weekday}`;
+}
+
+export function serializeBoardSvg(
   settings: Settings,
   homework: Record<string, HomeworkItem>,
-  viewingExpired: boolean,
+  options: { viewingExpired: boolean; selectedExpiredDate?: string; showTodayOnly?: boolean },
 ): string {
-  const width = 720;
-  const contentScale = settings.Pages.Basic.contentScale / 100;
+  const maxWidth = 720;
+  const showExpired = options.showTodayOnly === true ? false : options.viewingExpired;
+  const selectedExpiredDate = options.selectedExpiredDate ?? "";
+  const scaleSetting = settings.Pages.Basic.contentScale;
+  const contentScale = scaleSetting / 100;
+  const cardScale = scaleSetting / 110;
   const padding = 16;
-  const cardWidth = 280;
-  const cardGap = 12;
-  const cardInnerWidth = cardWidth - 30;
+  const baseCardWidth = 280 * cardScale;
+  const cardWidth = baseCardWidth;
+  const cardGap = 12 * cardScale;
   const fontFamily = "Segoe UI, Noto Sans SC, Microsoft YaHei, sans-serif";
   const textCanvas = document.createElement("canvas");
   const measureContext = textCanvas.getContext("2d");
@@ -182,9 +192,11 @@ function serializeBoardSvg(
   const boardGroups = settings.Pages.Subjects.items
     .map((subject) => ({
       subject,
-      items: Object.values(homework).filter((item) => (
-        item.SubjectId === subject.Id && isHomeworkExpired(item) === viewingExpired
-      )),
+      items: Object.values(homework).filter((item) => {
+        if (item.SubjectId !== subject.Id) return false;
+        const expired = isHomeworkExpired(item);
+        return showExpired ? expired && item.DueAt === selectedExpiredDate : !expired;
+      }),
     }))
     .filter(({ items }) => items.length);
   const contentFontSize = 18 * contentScale;
@@ -197,71 +209,115 @@ function serializeBoardSvg(
   const tagPaddingY = 3 * contentScale;
   const tagMinHeight = 26 * contentScale;
   const tagGap = 6 * contentScale;
-  const tagRowGap = 5 * contentScale;
-  const cardMarkup = boardGroups.map(({ subject, items }) => {
+  const headingFontSize = 18 * contentScale;
+  const headingHeight = Math.max(22, headingFontSize * 1.25);
+  const dueLineHeight = dueFontSize * 1.3;
+  const hideDueDate = settings.Pages.Basic.hideDueDate;
+  const showCount = !settings.Pages.Basic.hideHomeworkCount;
+  const titleStyle: TextStyle = { ...defaultTextStyle, bold: true, color: "#263746" };
+  type BoardGroup = { subject: Subject; items: HomeworkItem[] };
+
+  const buildCardLayout = (group: BoardGroup, targetWidth: number, forcedHeight = 0): {
+    markup: string;
+    height: number;
+    naturalHeight: number;
+  } => {
+    const { subject, items } = group;
+    const innerWidth = targetWidth - 30;
+    const previewBodyWidth = innerWidth - 20;
     const itemLayouts = items.map((item) => {
-      const lines = getTextLines(item.ContentHtml, cardInnerWidth - 20, contentFontSize);
-      const tagRows: Array<Array<{ tag: HomeworkTag; width: number; height: number; lines: TextLine[] }>> = [];
-      const tagRowHeights: number[] = [];
-      let tagRow: Array<{ tag: HomeworkTag; width: number; height: number; lines: TextLine[] }> = [];
-      let tagRowWidth = 0;
-      const addTagRow = (): void => {
-        tagRows.push(tagRow);
-        tagRowHeights.push(Math.max(...tagRow.map(({ height }) => height)));
-        tagRow = [];
-        tagRowWidth = 0;
+      const lines = getTextLines(item.ContentHtml, previewBodyWidth, contentFontSize);
+      type FlowTag = {
+        tag: HomeworkTag;
+        width: number;
+        height: number;
+        lines: TextLine[];
+        x: number;
       };
+      type FlowRow = { top: number; height: number; tags: FlowTag[] };
+      const resolvedTags: FlowTag[] = [];
       for (const tagId of item.Tags ?? []) {
         const tag = settings.Pages.Tags.items.find((candidate) => candidate.Id === tagId);
         if (!tag) continue;
-        const tagWidth = Math.min(cardInnerWidth, measureText(tag.Name, defaultTextStyle, tagFontSize) + tagPaddingX * 2 + 2);
+        const tagWidth = Math.min(previewBodyWidth, measureText(tag.Name, defaultTextStyle, tagFontSize) + tagPaddingX * 2 + 2);
         const tagLines = getTextLines(htmlEscape(tag.Name), tagWidth - tagPaddingX * 2 - 2, tagFontSize);
         const tagHeight = Math.max(tagMinHeight, tagLines.length * tagLineHeight + tagPaddingY * 2 + 2);
-        if (tagRow.length && tagRowWidth + tagGap + tagWidth > cardInnerWidth) {
-          addTagRow();
-        }
-        tagRow.push({ tag, width: tagWidth, height: tagHeight, lines: tagLines });
-        tagRowWidth += (tagRow.length > 1 ? tagGap : 0) + tagWidth;
+        resolvedTags.push({ tag, width: tagWidth, height: tagHeight, lines: tagLines, x: 0 });
       }
-      if (tagRow.length) addTagRow();
-      const textHeight = Math.max(1, lines.length) * contentLineHeight;
-      const tagHeight = tagRowHeights.reduce((total, height) => total + height, 0)
-        + Math.max(0, tagRows.length - 1) * tagRowGap
-        + (tagRows.length ? tagRowGap : 0);
+      const lastLine = lines[lines.length - 1] ?? [];
+      let lastLineWidth = 0;
+      for (const run of lastLine) {
+        lastLineWidth += measureText(run.text, run.style, contentFontSize);
+      }
+      const tagRows: FlowRow[] = [];
+      let currentRow: FlowRow = {
+        top: Math.max(0, lines.length - 1) * contentLineHeight,
+        height: contentLineHeight,
+        tags: [],
+      };
+      let rowUsedWidth = lastLineWidth;
+      if (resolvedTags.length) {
+        const totalTagWidth = resolvedTags.reduce((total, tag) => total + tag.width, 0)
+          + Math.max(0, resolvedTags.length - 1) * tagGap;
+        const groupWidth = Math.min(previewBodyWidth, totalTagWidth);
+        if (rowUsedWidth > 0 && rowUsedWidth + tagGap + groupWidth > previewBodyWidth) {
+          currentRow.height = Math.max(currentRow.height, ...currentRow.tags.map(({ height }) => height));
+          tagRows.push(currentRow);
+          currentRow = {
+            top: currentRow.top + currentRow.height,
+            height: contentLineHeight,
+            tags: [],
+          };
+          rowUsedWidth = 0;
+        }
+      }
+      for (const tag of resolvedTags) {
+        if (rowUsedWidth > 0 && rowUsedWidth + tagGap + tag.width > previewBodyWidth) {
+          currentRow.height = Math.max(currentRow.height, ...currentRow.tags.map(({ height }) => height));
+          tagRows.push(currentRow);
+          currentRow = {
+            top: currentRow.top + currentRow.height,
+            height: contentLineHeight,
+            tags: [],
+          };
+          rowUsedWidth = 0;
+        }
+        const offsetX = rowUsedWidth > 0 ? rowUsedWidth + tagGap : 0;
+        currentRow.tags.push({ ...tag, x: offsetX });
+        currentRow.height = Math.max(currentRow.height, tag.height);
+        rowUsedWidth = offsetX + tag.width;
+      }
+      if (currentRow.tags.length) {
+        currentRow.height = Math.max(currentRow.height, ...currentRow.tags.map(({ height }) => height));
+        tagRows.push(currentRow);
+      }
       return {
         lines,
         tagRows,
-        tagRowHeights,
-        textHeight,
-        height: textHeight + tagHeight,
+        height: currentRow.top + currentRow.height,
       };
     });
-    const previewHeight = Math.max(
-      38,
-      itemLayouts.reduce((total, item) => total + item.height, 0) + Math.max(0, itemLayouts.length - 1) * 3,
-    );
-    const headingFontSize = 18 * contentScale;
-    const headingHeight = Math.max(22, headingFontSize * 1.25);
-    const dueLineHeight = dueFontSize * 1.3;
-    const hideDueDate = settings.Pages.Basic.hideDueDate;
-    const height = Math.max(
-      hideDueDate ? 108 : 128,
-      14 + headingHeight + 8 + previewHeight + (hideDueDate ? 12 : 8 + 5 + 1 + dueLineHeight + 12) + 2,
-    );
-    const titleStyle: TextStyle = { ...defaultTextStyle, bold: true, color: "#263746" };
-    const titleMaxWidth = cardWidth - 30 - measureText(`${items.length} 条作业`, defaultTextStyle, countFontSize) - 8 - 16;
-    const title = truncateText(subject.Name, titleMaxWidth, titleStyle, headingFontSize);
+    const previewHeight = itemLayouts.reduce((total, item) => total + item.height, 0)
+      + Math.max(0, itemLayouts.length - 1) * 3;
+    const naturalHeight = 15 + headingHeight + 8 + previewHeight
+      + (hideDueDate ? 12 : 8 + 5 + 1 + dueLineHeight + 12) + 2;
+    const height = Math.max(naturalHeight, forcedHeight);
     const count = `${items.length} 条作业`;
-    const previewTop = 14 + headingHeight + 8;
+    const countWidth = showCount ? measureText(count, defaultTextStyle, countFontSize) : 0;
+    const titleMaxWidth = Math.max(20, targetWidth - 30 - countWidth - (showCount ? 8 : 0) - 16);
+    const title = truncateText(subject.Name, titleMaxWidth, titleStyle, headingFontSize);
+    const previewTop = 15 + headingHeight + 8;
     let itemTop = previewTop;
-    const itemMarkup = itemLayouts.map(({ lines, tagRows, tagRowHeights, textHeight, height: itemHeight }) => {
+    const itemMarkup = itemLayouts.map(({ lines, tagRows, height: itemHeight }) => {
       const textX = 36;
-      let markup = `<text x="17" y="${itemTop + contentFontSize}" font-family="${fontFamily}" font-size="${20 * contentScale}" fill="#000000">·</text>`;
+      const dotBaseline = itemTop + contentFontSize - contentScale / 2;
+      let markup = `<text x="17" y="${dotBaseline}" font-family="${fontFamily}" font-size="${20 * contentScale}" fill="#000000">·</text>`;
       markup += renderTextLines(lines, textX, itemTop, contentFontSize, contentLineHeight);
-      let tagTop = itemTop + textHeight + (tagRows.length ? tagRowGap : 0);
-      for (const [rowIndex, row] of tagRows.entries()) {
-        let tagX = 15;
-        for (const { tag, width: tagWidth, height: tagHeight, lines: tagLines } of row) {
+      for (const row of tagRows) {
+        const tagRowTop = itemTop + row.top;
+        for (const { tag, x, width: tagWidth, height: tagHeight, lines: tagLines } of row.tags) {
+          const tagX = textX + x;
+          const tagTop = tagRowTop + (row.height - tagHeight) / 2;
           const color = validColor(tag.Color);
           const textBlockHeight = tagLines.length * tagLineHeight;
           const textTop = tagTop + (tagHeight - textBlockHeight) / 2;
@@ -280,9 +336,7 @@ function serializeBoardSvg(
               tagLineHeight,
             );
           });
-          tagX += tagWidth + tagGap;
         }
-        tagTop += tagRowHeights[rowIndex] + tagRowGap;
       }
       itemTop += itemHeight + 3;
       return markup;
@@ -291,37 +345,111 @@ function serializeBoardSvg(
     const dueBaseline = height - 12 - (dueLineHeight - dueFontSize) / 2;
     const dueMarkup = hideDueDate
       ? ""
-      : `<line x1="15" y1="${dueLineY}" x2="${cardWidth - 15}" y2="${dueLineY}" stroke="#edf0f2"/><text x="15" y="${dueBaseline}" font-family="${fontFamily}" font-size="${dueFontSize}" fill="#86939d">过期时间 · ${htmlEscape(items[0].DueAt)}</text>`;
-    const markup = `<g transform="translate(0 0)"><rect width="${cardWidth}" height="${height}" rx="7" fill="#ffffff" stroke="#b6c8d6"/><text x="15" y="${14 + headingFontSize}" font-family="${fontFamily}" font-size="${headingFontSize}" font-weight="650" fill="#263746">${htmlEscape(title)}</text><text x="${cardWidth - 15}" y="${14 + countFontSize}" text-anchor="end" font-family="${fontFamily}" font-size="${countFontSize}" fill="#798895">${htmlEscape(count)}</text>${itemMarkup}${dueMarkup}</g>`;
-    return { markup, height };
-  });
+      : `<line x1="15" y1="${dueLineY}" x2="${targetWidth - 15}" y2="${dueLineY}" stroke="#edf0f2"/><text x="15" y="${dueBaseline}" font-family="${fontFamily}" font-size="${dueFontSize}" fill="#86939d">过期时间 · ${htmlEscape(items[0].DueAt)}</text>`;
+    const countMarkup = showCount
+      ? `<text x="${targetWidth - 15}" y="${15 + countFontSize}" text-anchor="end" font-family="${fontFamily}" font-size="${countFontSize}" fill="#798895">${htmlEscape(count)}</text>`
+      : "";
+    const markup = `<g transform="translate(0 0)"><rect width="${targetWidth}" height="${height}" rx="7" fill="#ffffff" stroke="#b6c8d6"/><text x="15" y="${15 + headingFontSize}" font-family="${fontFamily}" font-size="${headingFontSize}" font-weight="650" fill="#263746">${htmlEscape(title)}</text>${countMarkup}${itemMarkup}${dueMarkup}</g>`;
+    return { markup, height, naturalHeight };
+  };
 
-  const columns = Math.max(1, Math.floor((width - padding * 2 + cardGap) / (cardWidth + cardGap)));
   let contentTop = 42 + 15;
   let gridMarkup = "";
-  if (viewingExpired) {
+  if (showExpired) {
     contentTop += 30;
     gridMarkup += `<text x="${padding}" y="${42 + 15 + 18}" font-family="${fontFamily}" font-size="18" font-weight="600" fill="#17212b">过期作业</text>`;
   }
+
+  let width = padding * 2 + cardWidth;
   let contentHeight = 160;
-  if (cardMarkup.length) {
+  const maxColumns = Math.min(2, Math.max(1, Math.floor((maxWidth - padding * 2 + cardGap) / (cardWidth + cardGap))));
+  const columns = boardGroups.length ? Math.min(maxColumns, boardGroups.length) : maxColumns;
+  width = padding * 2 + columns * cardWidth + Math.max(0, columns - 1) * cardGap;
+  if (boardGroups.length) {
+    const cardLayouts = boardGroups.map((group) => buildCardLayout(group, cardWidth));
+    // Read cards top-to-bottom, then left-to-right: each column receives a
+    // contiguous slice of the card list. Choose the slices so the tallest
+    // column (and thus the difference between columns) is as small as possible.
+    const splitIntoColumns = (heights: number[], columnCount: number): number[][] => {
+      const count = heights.length;
+      if (!count) return [];
+      if (columnCount <= 1 || count === 1) {
+        return [Array.from({ length: count }, (_, index) => index)];
+      }
+      const used = Math.min(columnCount, count);
+      const stackHeight = (start: number, end: number): number => {
+        let total = 0;
+        for (let index = start; index < end; index += 1) {
+          total += heights[index] + (index > start ? cardGap : 0);
+        }
+        return total;
+      };
+      const best: { maxHeight: number; previous: number }[][] = [];
+      for (let cols = 0; cols <= used; cols += 1) {
+        best.push(Array.from({ length: count + 1 }, () => ({ maxHeight: Infinity, previous: 0 })));
+      }
+      best[0][0].maxHeight = 0;
+      for (let cols = 1; cols <= used; cols += 1) {
+        for (let end = cols; end <= count; end += 1) {
+          for (let start = cols - 1; start < end; start += 1) {
+            const previousMax = best[cols - 1][start].maxHeight;
+            if (!Number.isFinite(previousMax)) continue;
+            const maxHeight = Math.max(previousMax, stackHeight(start, end));
+            const current = best[cols][end];
+            // On equal column heights, put more cards in the left column so the
+            // right column holds fewer cards.
+            if (
+              maxHeight < current.maxHeight - 0.001
+              || (Math.abs(maxHeight - current.maxHeight) <= 0.001 && start > current.previous)
+            ) {
+              current.maxHeight = maxHeight;
+              current.previous = start;
+            }
+          }
+        }
+      }
+      const groups: number[][] = [];
+      let end = count;
+      for (let cols = used; cols >= 1; cols -= 1) {
+        const start = best[cols][end].previous;
+        groups.unshift(Array.from({ length: end - start }, (_, offset) => start + offset));
+        end = start;
+      }
+      return groups;
+    };
     // Stack cards independently in each column so a shorter card does not
     // leave a blank gap above the next card in its column.
-    const columnTops = Array.from({ length: columns }, () => contentTop);
-    cardMarkup.forEach((card, index) => {
-      const column = index % columns;
+    const columnCards = splitIntoColumns(cardLayouts.map((card) => card.height), columns);
+    const columnTops = columnCards.map(() => contentTop);
+    columnCards.forEach((indices, column) => {
       const x = padding + column * (cardWidth + cardGap);
-      gridMarkup += `<g transform="translate(${x} ${columnTops[column]})">${card.markup}</g>`;
-      columnTops[column] += card.height + cardGap;
+      for (const index of indices) {
+        const card = cardLayouts[index];
+        gridMarkup += `<g transform="translate(${x} ${columnTops[column]})">${card.markup}</g>`;
+        columnTops[column] += card.height + cardGap;
+      }
     });
     contentHeight = Math.max(...columnTops) - contentTop - cardGap;
-  } else {
-    const emptyTitle = viewingExpired ? "没有过期作业" : "还没有作业";
-    const emptyDescription = viewingExpired ? "过期作业会在这里保留一天。" : "点击底部“布置”给科目添加作业。";
+  }
+  if (!boardGroups.length) {
+    const emptyTitle = showExpired ? "没有过期作业" : "还没有作业";
+    const emptyDescription = showExpired ? "过期作业会在这里保留一天。" : "点击底部“布置”给科目添加作业。";
     const centerX = width / 2;
     const centerY = contentTop + 80;
-    gridMarkup += `<circle cx="${centerX}" cy="${centerY - 28}" r="19" fill="#ffffff" stroke="#e2e5e7"/><text x="${centerX}" y="${centerY - 23}" text-anchor="middle" font-family="${fontFamily}" font-size="20" fill="${settings.Pages.Basic.themeTop}">⌖</text><text x="${centerX}" y="${centerY + 8}" text-anchor="middle" font-family="${fontFamily}" font-size="17" font-weight="600" fill="#293238">${htmlEscape(emptyTitle)}</text><text x="${centerX}" y="${centerY + 34}" text-anchor="middle" font-family="${fontFamily}" font-size="12" fill="#687078">${htmlEscape(emptyDescription)}</text>`;
+    const themeTop = settings.Pages.Basic.themeTop;
+    gridMarkup += `<circle cx="${centerX}" cy="${centerY - 28}" r="19" fill="#ffffff" stroke="#d7e5ef"/><text x="${centerX}" y="${centerY - 23}" text-anchor="middle" font-family="${fontFamily}" font-size="20" fill="${htmlEscape(themeTop)}">⌖</text><text x="${centerX}" y="${centerY + 8}" text-anchor="middle" font-family="${fontFamily}" font-size="17" font-weight="600" fill="#43586b">${htmlEscape(emptyTitle)}</text><text x="${centerX}" y="${centerY + 34}" text-anchor="middle" font-family="${fontFamily}" font-size="12" fill="#687786">${htmlEscape(emptyDescription)}</text>`;
   }
   const height = Math.ceil(contentTop + contentHeight + 20 + 2);
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="${width}" height="${height}" fill="${settings.Pages.Basic.themeBottom}"/><rect width="${width}" height="42" fill="${settings.Pages.Basic.themeTop}"/><text x="13" y="27" font-family="${fontFamily}" font-size="17" font-weight="700" fill="#ffffff">${htmlEscape(settings.Pages.Basic.windowTitle)}</text>${gridMarkup}<rect x="0.5" y="0.5" width="${width - 1}" height="${height - 1}" fill="none" stroke="#d4e0e5"/></svg>`;
+  const dateText = formatTitleDate();
+  const dateFontSize = 12;
+  const dateWidth = measureText(dateText, { ...defaultTextStyle, bold: true }, dateFontSize);
+  const headerTitle = truncateText(
+    settings.Pages.Basic.windowTitle,
+    Math.max(40, width - 13 - 12 - dateWidth - 14),
+    titleStyle,
+    17,
+  );
+  const themeTop = htmlEscape(settings.Pages.Basic.themeTop);
+  const themeBottom = htmlEscape(settings.Pages.Basic.themeBottom);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="${width}" height="${height}" fill="${themeBottom}"/><rect width="${width}" height="42" fill="${themeTop}"/><text x="13" y="27" font-family="${fontFamily}" font-size="17" font-weight="700" fill="#ffffff">${htmlEscape(headerTitle)}</text><text x="${width - 13}" y="26" text-anchor="end" font-family="${fontFamily}" font-size="${dateFontSize}" font-weight="600" fill="#ffffff" fill-opacity="0.86">${htmlEscape(dateText)}</text>${gridMarkup}<path d="M0.5 42V${height - 0.5}H${width - 0.5}V42" fill="none" stroke="#d4e0ea"/></svg>`;
 }

@@ -5,7 +5,7 @@ export const DEFAULT_TAGS: HomeworkTag[] = [
   { Id: "built-in-not-submit", Name: "不交", Color: DEFAULT_TAG_COLOR },
   { Id: "built-in-noon-homework", Name: "中午作业", Color: DEFAULT_TAG_COLOR },
 ];
-export const DEFAULT_KEYPAD_FIELDS = ["课", "例", "变", "T", "P"];
+export const DEFAULT_QUICK_PHRASES = ["课", "T", "P", "D"];
 export const THEME_PALETTES: ThemePalette[] = [
   { top: "#0878d1", bottom: "#dde8f9" },
   { top: "#516164", bottom: "#d4e6e9" },
@@ -37,7 +37,12 @@ export const defaultSettings: Settings = {
       contentScale: 110,
       boardOpacity: 100,
       hideDueDate: false,
+      hideHomeworkCount: false,
+      compactMode: true,
+      autoFontSize: false,
+      disableWindowCorners: false,
       quickExportPath: "",
+      webShare: false,
       autoCheckUpdates: true,
       includePrerelease: false,
       onboardingCompleted: true,
@@ -50,7 +55,8 @@ export const defaultSettings: Settings = {
         Name,
       })),
     },
-    Templates: { Common: [], BySubject: {}, Keypad: [...DEFAULT_KEYPAD_FIELDS] },
+    Templates: { Common: [], BySubject: {} },
+    QuickPhrases: { items: [...DEFAULT_QUICK_PHRASES], initialized: true },
     Tags: { items: structuredClone(DEFAULT_TAGS) },
   },
 };
@@ -63,13 +69,16 @@ export function normalizeTemplateFields(value: unknown): string[] {
     .filter(Boolean))];
 }
 
-export function normalizeKeypadFields(value: unknown): string[] {
-  if (!Array.isArray(value)) return [...DEFAULT_KEYPAD_FIELDS];
-  return [...new Set(value
-    .filter((field): field is string => typeof field === "string")
-    .map((field) => field.trim())
-    .filter((field) => Array.from(field).length === 1))]
-    .slice(0, 5);
+export function normalizeQuickPhrases(value: unknown): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const phrase of normalizeTemplateFields(value)) {
+    const key = phrase.toLocaleLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(phrase);
+  }
+  return result;
 }
 
 export function normalizeSettings(input: Partial<Settings> | null): Settings {
@@ -77,6 +86,14 @@ export function normalizeSettings(input: Partial<Settings> | null): Settings {
   const subjectInputs = input?.Pages?.Subjects?.items;
   const tags = input?.Pages?.Tags?.items;
   const templates = input?.Pages?.Templates;
+  const quickPhrases = input?.Pages?.QuickPhrases;
+  const storedQuickPhrases = normalizeQuickPhrases(quickPhrases?.items);
+  const legacyKeypadValue = (templates as unknown as { Keypad?: unknown } | undefined)?.Keypad;
+  const legacyKeypad = normalizeQuickPhrases(legacyKeypadValue)
+    .filter((field) => Array.from(field).length === 1).slice(0, 5);
+  const quickPhraseItems = quickPhrases?.initialized === true
+    ? storedQuickPhrases
+    : normalizeQuickPhrases([...legacyKeypad, ...DEFAULT_QUICK_PHRASES, ...storedQuickPhrases]);
   const zoom = Number(basic?.zoom ?? 100);
   const contentScale = Number(basic?.contentScale ?? 110);
   const boardOpacity = Number(basic?.boardOpacity ?? 100);
@@ -120,7 +137,12 @@ export function normalizeSettings(input: Partial<Settings> | null): Settings {
         contentScale: Number.isFinite(contentScale) ? Math.min(150, Math.max(80, contentScale)) : 110,
         boardOpacity: Number.isFinite(boardOpacity) ? Math.min(100, Math.max(0, boardOpacity)) : 100,
         hideDueDate: basic?.hideDueDate === true,
+        hideHomeworkCount: basic?.hideHomeworkCount === true,
+        compactMode: basic?.compactMode !== false,
+        autoFontSize: basic?.autoFontSize === true,
+        disableWindowCorners: basic?.disableWindowCorners === true,
         quickExportPath: basic?.quickExportPath ?? "",
+        webShare: basic?.webShare === true,
         autoCheckUpdates: basic?.autoCheckUpdates !== false,
         includePrerelease: basic?.includePrerelease === true,
         onboardingCompleted: basic?.onboardingCompleted !== false,
@@ -131,7 +153,10 @@ export function normalizeSettings(input: Partial<Settings> | null): Settings {
       Templates: {
         Common: normalizeTemplateFields(templates?.Common),
         BySubject: bySubject,
-        Keypad: normalizeKeypadFields(templates?.Keypad),
+      },
+      QuickPhrases: {
+        items: quickPhraseItems,
+        initialized: true,
       },
       Tags: {
         items: Array.isArray(tags)

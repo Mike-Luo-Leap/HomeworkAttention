@@ -1,3 +1,5 @@
+mod web_share;
+
 use std::{fs, io::Write, path::PathBuf};
 use tauri::{
     menu::{Menu, MenuItem},
@@ -440,6 +442,58 @@ fn open_onscreen_keyboard(window: WebviewWindow) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn set_window_rounded(window: WebviewWindow, rounded: bool) -> Result<(), String> {
+    let handle = window
+        .hwnd()
+        .map_err(|error| format!("Unable to get window handle: {error}"))?;
+    set_window_rounded_handle(handle.0 as isize, rounded)
+}
+
+#[cfg(target_os = "windows")]
+fn set_window_rounded_handle(window_handle: isize, rounded: bool) -> Result<(), String> {
+    use std::ffi::c_void;
+
+    #[link(name = "dwmapi")]
+    extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: isize,
+            attribute: u32,
+            value: *const c_void,
+            size: u32,
+        ) -> i32;
+    }
+
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    const DWMWCP_ROUND: u32 = 2;
+    const DWMWCP_DONOTROUND: u32 = 1;
+    let preference: u32 = if rounded {
+        DWMWCP_ROUND
+    } else {
+        DWMWCP_DONOTROUND
+    };
+    let result = unsafe {
+        DwmSetWindowAttribute(
+            window_handle,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            &preference as *const u32 as *const c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    if result < 0 {
+        return Err(format!(
+            "DwmSetWindowAttribute failed (0x{:08X})",
+            result as u32
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn set_window_rounded_handle(_window_handle: isize, _rounded: bool) -> Result<(), String> {
+    Ok(())
+}
+
+#[tauri::command]
 async fn open_popup_window(
     app: AppHandle,
     view: String,
@@ -468,6 +522,9 @@ async fn open_popup_window(
         "editor" => {
             let subject_id = subject_id.ok_or_else(|| "Missing homework subject id".to_string())?;
             let expired_only = expired_only.unwrap_or(false);
+            if expired_only {
+                return Err("过期作业不可编辑".to_string());
+            }
             if subject_id.len() != 36
                 || !subject_id
                     .chars()
@@ -508,7 +565,7 @@ async fn open_popup_window(
         .min_inner_size(min_width, min_height)
         .resizable(true)
         .decorations(true)
-        .skip_taskbar(true)
+        .skip_taskbar(false)
         .build()
         .map_err(|error| format!("Unable to open the popup window: {error}"))
         .and_then(|window| {
@@ -533,6 +590,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            app.manage(web_share::new_state());
             let open = MenuItem::with_id(app, "open", "显示作业板", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出应用", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
@@ -574,9 +632,20 @@ pub fn run() {
             exit_application,
             open_onscreen_keyboard,
             open_popup_window,
+            set_window_rounded,
             restore_window_position,
-            save_window_position
+            save_window_position,
+            web_share::start_web_share,
+            web_share::update_web_share_snapshot,
+            web_share::stop_web_share,
+            web_share::get_web_share_status
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<web_share::SharedWebShareState>();
+                web_share::shutdown(state.inner());
+            }
+        });
 }

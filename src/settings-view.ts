@@ -1,5 +1,5 @@
 import { DEFAULT_TAG_COLOR, getTagTextColor, THEME_PALETTES } from "./settings-model";
-import type { Settings, SettingsPage } from "./types";
+import type { Settings, SettingsPage, WebShareStatus } from "./types";
 import { htmlEscape, icon } from "./ui";
 
 export type SettingsViewModel = {
@@ -13,43 +13,45 @@ export type SettingsViewModel = {
   updateAvailable: boolean;
   updateStatusMessage: string;
   subjectDialogOpen: string | null | undefined;
+  webShareStatus: WebShareStatus;
 };
 
+const SETTINGS_PAGES: Array<[SettingsPage, string]> = [
+  ["Basic", "通用"],
+  ["Appearance", "外观"],
+  ["Subjects", "科目"],
+  ["Templates", "模板"],
+  ["Tags", "标签"],
+  ["Experimental", "实验性"],
+  ["Updates", "更新"],
+  ["About", "关于"],
+];
+
 export function renderSettingsView(root: HTMLElement, model: SettingsViewModel): void {
-  const appearancePage = model.page === "Appearance";
-  const subjectPage = model.page === "Subjects";
-  const templatePage = model.page === "Templates";
-  const tagPage = model.page === "Tags";
-  const updatesPage = model.page === "Updates";
-  const aboutPage = model.page === "About";
-  const content = appearancePage
-    ? renderAppearancePage(model)
-    : subjectPage
-      ? renderSubjectsPage(model)
-      : templatePage
-        ? renderTemplatesPage(model)
-        : tagPage
-          ? renderTagsPage(model)
-          : updatesPage
-            ? renderUpdatesPage(model)
-            : aboutPage
-              ? renderAboutPage(model)
-              : renderBasicPage(model);
+  const content = model.page === "Subjects"
+    ? renderSubjectsPage(model)
+    : model.page === "Templates"
+      ? renderTemplatesPage(model)
+      : model.page === "Tags"
+        ? renderTagsPage(model)
+        : model.page === "Experimental"
+          ? renderExperimentalPage(model)
+          : model.page === "Appearance"
+            ? renderAppearancePage(model, true)
+            : model.page === "Updates"
+              ? renderUpdatesPage(model)
+              : model.page === "About"
+                ? renderAboutPage(model)
+                : renderBasicPage(model);
   root.innerHTML = `
-    <main class="settings-shell">
+    <main class="settings-shell ${model.nativePopup ? "is-native-popup" : ""}">
       ${model.nativePopup ? "" : `<header class="settings-titlebar"><span class="settings-app-icon">${icon("settings")}</span><span>应用设置</span><span class="settings-window-caption">作业板设置</span><button class="icon-button settings-close" data-action="settings-close" aria-label="关闭设置">${icon("close")}</button></header>`}
       <header class="settings-banner"><h1>应用设置</h1><span>作业板</span></header>
       <div class="settings-layout">
         <nav class="settings-nav" aria-label="设置页面">
-          <button class="settings-nav-item ${model.page === "Basic" ? "selected" : ""}" data-page="Basic">基本</button>
-          <button class="settings-nav-item ${appearancePage ? "selected" : ""}" data-page="Appearance">外观</button>
-          <button class="settings-nav-item ${subjectPage ? "selected" : ""}" data-page="Subjects">科目</button>
-          <button class="settings-nav-item ${templatePage ? "selected" : ""}" data-page="Templates">模板</button>
-          <button class="settings-nav-item ${tagPage ? "selected" : ""}" data-page="Tags">标签</button>
-          <button class="settings-nav-item ${updatesPage ? "selected" : ""}" data-page="Updates">更新</button>
-          <button class="settings-nav-item ${aboutPage ? "selected" : ""}" data-page="About">关于</button>
+          ${SETTINGS_PAGES.map(([page, label]) => `<button class="settings-nav-item ${model.page === page ? "selected" : ""}" data-page="${page}">${label}</button>`).join("")}
         </nav>
-        <section class="settings-content">${content}</section>
+        <section class="settings-content" data-page="${model.page}">${content}</section>
       </div>
       ${renderSubjectDialog(model.settings, model.subjectDialogOpen)}
       <div id="toast" class="toast settings-toast" role="status" aria-live="polite"></div>
@@ -88,7 +90,7 @@ export function renderSubjectDialog(settings: Settings, subjectDialogOpen: strin
     </div>`;
 }
 
-export function renderAppearancePage(model: SettingsViewModel): string {
+export function renderAppearancePage(model: SettingsViewModel, includeInterfaceSettings = false): string {
   const settings = model.settings;
   return `
     <div class="settings-section-heading">${icon("palette")}<h2>外观</h2></div>
@@ -98,7 +100,8 @@ export function renderAppearancePage(model: SettingsViewModel): string {
           && settings.Pages.Basic.themeBottom === palette.bottom;
         return `<button class="theme-option ${selected ? "selected" : ""}" type="button" data-action="select-theme" data-theme-color="${palette.top}" aria-label="选择配色 ${palette.top}" aria-pressed="${selected}" style="--theme-option-top:${palette.top};--theme-option-bottom:${palette.bottom}"><span class="theme-preview" aria-hidden="true"></span>${selected ? '<span class="theme-selected-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></svg></span>' : ""}</button>`;
       }).join("")}
-    </div>`;
+    </div>
+    ${includeInterfaceSettings ? `<div class="appearance-interface-settings">${renderInterfaceSettings(model)}</div>` : ""}`;
 }
 
 function renderUpdatesPage(model: SettingsViewModel): string {
@@ -116,23 +119,73 @@ function renderUpdatesPage(model: SettingsViewModel): string {
 function renderBasicPage(model: SettingsViewModel): string {
   const basic = model.settings.Pages.Basic;
   return `
-    <div class="settings-section-heading">${icon("settings")}<h2>基本</h2></div>
+    <div class="settings-section-heading">${icon("settings")}<h2>通用</h2></div>
     <div class="settings-card toggle-card"><span class="setting-icon">${icon("pin")}</span><div class="setting-copy"><strong>窗口置底</strong><span>作业板固定在桌面底层，不会遮挡其他窗口。</span></div><span class="setting-fixed-value">始终开启</span></div>
     <div class="settings-card toggle-card"><span class="setting-icon">${icon("quick")}</span><div class="setting-copy"><strong>开机自启</strong><span>登录系统后自动启动作业板。</span></div><button class="toggle-switch ${model.autostartEnabled ? "on" : ""}" type="button" role="switch" aria-checked="${model.autostartEnabled}" aria-label="开机自启" data-action="toggle-autostart" ${model.isDesktop ? "" : "disabled"}><span></span></button></div>
-    <div class="settings-card toggle-card"><span class="setting-icon">${icon("clock")}</span><div class="setting-copy"><strong>隐藏过期时间</strong><span>开启后，作业板主界面的科目卡片不再显示过期时间。</span></div><button class="toggle-switch ${basic.hideDueDate ? "on" : ""}" type="button" role="switch" aria-checked="${basic.hideDueDate}" aria-label="隐藏过期时间" data-action="toggle-hide-due"><span></span></button></div>
     <label class="settings-card input-card"><span class="setting-icon">${icon("image")}</span><span class="setting-copy"><strong>窗口标题</strong><span>在作业板窗口上显示的标题。</span></span><input class="settings-inline-input" data-setting="windowTitle" maxlength="24" value="${htmlEscape(basic.windowTitle)}" aria-label="窗口标题"></label>
-    <label class="settings-card input-card export-path-card"><span class="setting-icon">${icon("quick")}</span><span class="setting-copy"><strong>快捷导出图片路径</strong><span>选择图片保存目录；留空时使用系统图片目录。</span></span><input class="settings-inline-input path-input" data-setting="quickExportPath" value="${htmlEscape(basic.quickExportPath)}" placeholder="留空则保存到图片文件夹" aria-label="快捷导出图片路径"></label>
-    <div class="settings-section-heading secondary-heading">${icon("pin")}<h2>窗口行为</h2></div>
-    <div class="settings-note-card">窗口锁定时可以编辑作业；解锁后可拖动窗口，编辑功能会暂时停用。</div>`;
+    <div class="settings-card export-path-card"><span class="setting-icon">${icon("quick")}</span><div class="setting-copy"><strong>快捷导出图片路径</strong><span>点击右侧按钮选择图片保存目录；默认使用系统图片目录。</span></div><button class="settings-path-button" type="button" data-action="choose-export-path" title="选择快捷导出图片保存位置" aria-label="选择快捷导出图片保存位置">${icon("folder")}<span>选择文件夹</span></button></div>`;
+}
+
+function renderInterfaceSettings(model: SettingsViewModel): string {
+  const basic = model.settings.Pages.Basic;
+  return `
+    <div class="settings-card toggle-card"><span class="setting-icon">${icon("clock")}</span><div class="setting-copy"><strong>隐藏过期时间</strong><span>开启后，作业板主界面的科目卡片不再显示过期时间。</span></div><button class="toggle-switch ${basic.hideDueDate ? "on" : ""}" type="button" role="switch" aria-checked="${basic.hideDueDate}" aria-label="隐藏过期时间" data-action="toggle-hide-due"><span></span></button></div>
+    <div class="settings-card toggle-card"><span class="setting-icon">${icon("list")}</span><div class="setting-copy"><strong>隐藏作业条数</strong><span>开启后，作业板主界面科目卡片右上角不再显示作业条数。</span></div><button class="toggle-switch ${basic.hideHomeworkCount ? "on" : ""}" type="button" role="switch" aria-checked="${basic.hideHomeworkCount}" aria-label="隐藏作业条数" data-action="toggle-homework-count"><span></span></button></div>
+    <div class="settings-card toggle-card"><span class="setting-icon">${icon("layout")}</span><div class="setting-copy"><strong>固定板块宽度</strong><span>开启后，所有作业卡片保持固定宽度并排显示；关闭后，卡片会根据窗口宽度自动压缩或重新分配宽度。</span></div><button class="toggle-switch ${!basic.compactMode ? "on" : ""}" type="button" role="switch" aria-checked="${!basic.compactMode}" aria-label="固定板块宽度" data-action="toggle-compact-mode"><span></span></button></div>
+    <div class="settings-card toggle-card"><span class="setting-icon">${icon("font")}</span><div class="setting-copy"><strong>自动字体大小</strong><span>开启后，会根据作业量自动调整主界面字号，尽量让全部作业显示在屏幕内且不出现右侧滚动条；如果已经能全部显示，则保持默认字号。</span></div><button class="toggle-switch ${basic.autoFontSize ? "on" : ""}" type="button" role="switch" aria-checked="${basic.autoFontSize}" aria-label="自动字体大小" data-action="toggle-auto-font"><span></span></button></div>
+    <div class="settings-card toggle-card"><span class="setting-icon">${icon("maximize")}</span><div class="setting-copy"><strong>关闭主界面窗口圆角</strong><span>开启后，主界面窗口四角变为直角；关闭时保持系统默认圆角。</span></div><button class="toggle-switch ${basic.disableWindowCorners ? "on" : ""}" type="button" role="switch" aria-checked="${basic.disableWindowCorners}" aria-label="关闭主界面窗口圆角" data-action="toggle-window-corners"><span></span></button></div>`;
+}
+
+function renderWebShareStatusCard(model: SettingsViewModel): string {
+  if (!model.settings.Pages.Basic.webShare) return "";
+  if (!model.isDesktop) {
+    return `<div class="settings-card web-share-status-card"><span class="setting-icon">${icon("link")}</span><div class="setting-copy"><strong>网页查看</strong><span>网页查看仅在桌面应用内可用。</span></div></div>`;
+  }
+  const status = model.webShareStatus && model.webShareStatus.enabled ? model.webShareStatus : null;
+  if (status && status.phase === "running" && status.publicUrl) {
+    return `<div class="settings-card web-share-status-card is-running">
+      <span class="setting-icon">${icon("link")}</span>
+      <div class="setting-copy"><strong>网页查看地址</strong><span>${htmlEscape(status.message || "可在手机或电脑浏览器中打开以下网址查看今日作业。")}</span></div>
+      <div class="web-share-url-row">
+        <input class="web-share-url-input" readonly value="${htmlEscape(status.publicUrl)}" aria-label="网页查看地址" data-web-share-url>
+        <button class="settings-path-button web-share-button" type="button" data-action="copy-web-share-url">复制</button>
+        <button class="settings-path-button web-share-button" type="button" data-action="open-web-share-url">打开</button>
+      </div>
+    </div>`;
+  }
+  if (status && status.phase === "error") {
+    return `<div class="settings-card web-share-status-card is-error">
+      <span class="setting-icon">${icon("link")}</span>
+      <div class="setting-copy"><strong>网页查看启动失败</strong><span>${htmlEscape(status.message || "请检查网络后重试。")}</span></div>
+      <div class="web-share-actions">
+        <button class="settings-path-button web-share-button" type="button" data-action="open-cloudflared-download">下载页面</button>
+        <button class="settings-path-button web-share-button" type="button" data-action="retry-web-share">重试</button>
+      </div>
+    </div>`;
+  }
+  const message = status?.message || "正在启动网页查看…";
+  return `<div class="settings-card web-share-status-card">
+    <span class="setting-icon">${icon("link")}</span>
+    <div class="setting-copy"><strong>正在准备网页查看</strong><span>${htmlEscape(message)}</span></div>
+    <span class="web-share-spinner" aria-hidden="true"></span>
+  </div>`;
+}
+
+function renderExperimentalPage(model: SettingsViewModel): string {
+  const basic = model.settings.Pages.Basic;
+  return `
+    <div class="settings-section-heading">${icon("experiment")}<h2>实验性</h2></div>
+    <div class="settings-card toggle-card"><span class="setting-icon">${icon("link")}</span><div class="setting-copy"><strong>网页查看</strong><span>开启后在本机生成只读作业网页并提供临时访问地址；优先使用 Cloudflare Tunnel，受限时会自动切换到使用系统 ssh 的备用通道。电脑需保持开机且联网，重启应用或切换通道后地址会变化。</span></div><button class="toggle-switch ${basic.webShare ? "on" : ""}" type="button" role="switch" aria-checked="${basic.webShare}" aria-label="网页查看" data-action="toggle-web-share" ${model.isDesktop ? "" : "disabled"}><span></span></button></div>
+    ${renderWebShareStatusCard(model)}`;
 }
 
 export function renderSubjectsPage(model: SettingsViewModel): string {
   const items = model.settings.Pages.Subjects.items;
   return `
     <div class="subjects-heading"><div><span class="page-eyebrow">HOMEWORK ORGANIZATION</span><h2>科目</h2><p>管理作业板中显示的科目。</p></div><button class="add-subject-button" data-action="add-subject">${icon("add")}<span>添加科目</span></button></div>
-    <div class="subject-settings-list">
-      ${items.length ? items.map((item) => `<section class="subject-setting-card">
-        <header class="subject-setting-row"><span class="subject-color-dot"></span><span class="subject-setting-name">${htmlEscape(item.Name)}</span><button class="row-icon-button" data-action="edit-subject" data-id="${item.Id}" aria-label="编辑${htmlEscape(item.Name)}">${icon("edit")}</button><button class="row-icon-button delete-button" data-action="delete-subject" data-id="${item.Id}" aria-label="删除${htmlEscape(item.Name)}">${icon("trash")}</button></header>
+    <div class="subject-settings-list" data-reorder-list="subjects">
+      ${items.length ? items.map((item, index) => `<section class="subject-setting-card" data-reorder-item data-reorder-index="${index}">
+        <header class="subject-setting-row"><span class="subject-color-dot"></span><span class="subject-setting-name">${htmlEscape(item.Name)}</span><button class="row-icon-button" data-action="edit-subject" data-id="${item.Id}" aria-label="编辑${htmlEscape(item.Name)}">${icon("edit")}</button><button class="row-icon-button delete-button" data-action="delete-subject" data-id="${item.Id}" aria-label="删除${htmlEscape(item.Name)}">${icon("trash")}</button><button class="row-icon-button drag-handle-button" type="button" data-reorder-handle aria-label="拖动调整${htmlEscape(item.Name)}顺序" title="拖动调整顺序">${icon("grip")}</button></header>
       </section>`).join("") : `<div class="subjects-empty"><strong>还没有添加科目</strong><span>添加科目后即可开始布置作业。</span></div>`}
     </div>`;
 }
@@ -140,9 +193,16 @@ export function renderSubjectsPage(model: SettingsViewModel): string {
 function renderTemplateFields(list: string[], scope: "common" | "subject", subjectId = ""): string {
   const emptyText = scope === "common" ? "还没有通用作业模板" : "还没有专用作业模板";
   return `
-    <div class="subject-quick-field-list">${list.length
-      ? list.map((field, index) => `<div class="subject-quick-field-item"><span>${htmlEscape(field)}</span><button class="row-icon-button delete-button" data-action="delete-template" data-scope="${scope}"${subjectId ? ` data-id="${subjectId}"` : ""} data-index="${index}" aria-label="删除模板${htmlEscape(field)}">${icon("trash")}</button></div>`).join("")
+    <div class="subject-quick-field-list" data-reorder-list="${scope === "common" ? "templates-common" : "templates-subject"}"${scope === "subject" ? ` data-subject-id="${subjectId}"` : ""}>${list.length
+      ? list.map((field, index) => `<div class="subject-quick-field-item" data-reorder-item data-reorder-index="${index}"><span>${htmlEscape(field)}</span><button class="row-icon-button delete-button" data-action="delete-template" data-scope="${scope}"${subjectId ? ` data-id="${subjectId}"` : ""} data-index="${index}" aria-label="删除模板${htmlEscape(field)}">${icon("trash")}</button><button class="row-icon-button drag-handle-button" type="button" data-reorder-handle aria-label="拖动调整模板${htmlEscape(field)}顺序" title="拖动调整顺序">${icon("grip")}</button></div>`).join("")
       : `<span class="quick-field-empty">${emptyText}</span>`}</div>`;
+}
+
+function renderQuickPhrases(list: string[]): string {
+  return `
+    <div class="subject-quick-field-list" data-reorder-list="quick-phrases">${list.length
+      ? list.map((phrase, index) => `<div class="subject-quick-field-item" data-reorder-item data-reorder-index="${index}"><span>${htmlEscape(phrase)}</span><button class="row-icon-button delete-button" data-action="delete-quick-phrase" data-index="${index}" aria-label="删除快捷短语${htmlEscape(phrase)}">${icon("trash")}</button><button class="row-icon-button drag-handle-button" type="button" data-reorder-handle aria-label="拖动调整快捷短语${htmlEscape(phrase)}顺序" title="拖动调整顺序">${icon("grip")}</button></div>`).join("")
+      : `<span class="quick-field-empty">还没有快捷短语</span>`}</div>`;
 }
 
 function renderTemplatesPage(model: SettingsViewModel): string {
@@ -160,13 +220,6 @@ function renderTemplatesPage(model: SettingsViewModel): string {
       </div>
     </section>
     <section class="template-section">
-      <label class="settings-card input-card keypad-fields-setting">
-        <span class="setting-icon">${icon("quick")}</span>
-        <span class="setting-copy"><strong>数字小键盘快捷文本</strong><span>依次输入最多 5 个单字，例如：课例变TP。</span></span>
-        <input class="settings-inline-input" data-setting="keypadFields" maxlength="10" value="${htmlEscape(templates.Keypad.join(""))}" aria-label="数字小键盘快捷文本">
-      </label>
-    </section>
-    <section class="template-section">
       <div class="template-section-heading"><h3>专用作业模板</h3><p>为每一科单独设置，只会在布置对应科目的作业时显示。</p></div>
       ${subjects.length ? `<div class="subject-settings-list">
         ${subjects.map((subject) => `<section class="subject-setting-card">
@@ -177,6 +230,18 @@ function renderTemplatesPage(model: SettingsViewModel): string {
           </div>
         </section>`).join("")}
       </div>` : `<div class="subjects-empty"><strong>还没有添加科目</strong><span>请先在“科目”页面添加科目，再为它们设置专用模板。</span></div>`}
+    </section>
+    <section class="template-section">
+      <div class="template-section-heading"><h3>快捷短语</h3><p>显示在布置作业窗口右侧小键盘下方，点按即可填入作业内容。可自由添加或删除常用短语。</p></div>
+      <div class="subject-setting-card template-card">
+        <div class="subject-quick-field-editor">
+          <form class="quick-field-add" data-quick-phrase-form>
+            <input class="quick-field-input" maxlength="32" placeholder="添加快捷短语" aria-label="添加快捷短语">
+            <button class="quick-field-add-button" type="submit" aria-label="添加快捷短语">${icon("add")}</button>
+          </form>
+          ${renderQuickPhrases(model.settings.Pages.QuickPhrases.items)}
+        </div>
+      </div>
     </section>`;
 }
 
@@ -189,13 +254,14 @@ export function renderTagsPage(model: SettingsViewModel): string {
       <label class="tag-color-picker" title="选择标签颜色"><span>颜色</span><input type="color" name="color" value="${DEFAULT_TAG_COLOR}" aria-label="新标签颜色"></label>
       <button class="primary-button" type="submit">${icon("add")}<span>添加标签</span></button>
     </form>
-    <div class="tag-settings-list">
+    <div class="tag-settings-list" data-reorder-list="tags">
       ${tags.length
-        ? tags.map((tag) => `<div class="tag-setting-row" data-tag-row="${tag.Id}">
+        ? tags.map((tag, index) => `<div class="tag-setting-row" data-tag-row="${tag.Id}" data-reorder-item data-reorder-index="${index}">
           <span class="tag-preview" style="--tag-color:${tag.Color};--tag-text-color:${getTagTextColor(tag.Color)}">${htmlEscape(tag.Name)}</span>
             <input class="tag-setting-name" data-tag-name="${tag.Id}" maxlength="24" value="${htmlEscape(tag.Name)}" aria-label="标签名称">
             <label class="tag-color-picker" title="修改${htmlEscape(tag.Name)}颜色"><span>颜色</span><input type="color" data-tag-color="${tag.Id}" value="${tag.Color}" aria-label="${htmlEscape(tag.Name)}颜色"></label>
             <button class="row-icon-button delete-button" data-action="delete-tag" data-id="${tag.Id}" aria-label="删除标签${htmlEscape(tag.Name)}">${icon("trash")}</button>
+            <button class="row-icon-button drag-handle-button" type="button" data-reorder-handle aria-label="拖动调整标签${htmlEscape(tag.Name)}顺序" title="拖动调整顺序">${icon("grip")}</button>
           </div>`).join("")
         : `<div class="subjects-empty"><strong>还没有标签</strong><span>添加标签后，可在编辑作业时为每条作业单独标记。</span></div>`}
     </div>`;
