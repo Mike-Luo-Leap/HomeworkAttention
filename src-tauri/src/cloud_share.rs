@@ -13,8 +13,8 @@ use uuid::Uuid;
 const DEFAULT_BASE_URL: &str = "https://kv-service.wuyuan.dev";
 const DEFAULT_APP_ID: &str = "homeworkattention";
 const DEFAULT_KEY: &str = "homeworkattention-board";
-const DEFAULT_VIEWER_URL: &str =
-    "https://mike-luo-leap.github.io/HomeworkAttention/cloud-view.html";
+// Temporary fork hosting until GitHub Pages is enabled on the upstream repo.
+const DEFAULT_VIEWER_URL: &str = "https://leo-hry.github.io/HomeworkAttention/cloud-view.html";
 const SNAPSHOT_SCHEMA: &str = "homeworkattention-board/1";
 const CONFIG_FILE_NAME: &str = "CloudView.json";
 const MAX_SNAPSHOT_BYTES: usize = 100_000;
