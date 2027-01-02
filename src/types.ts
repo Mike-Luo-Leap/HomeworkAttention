@@ -25,7 +25,9 @@ export type Settings = {
       autoFontSize: boolean;
       disableWindowCorners: boolean;
       quickExportPath: string;
-      webShare: boolean;
+      footerScale: number;
+      footerShowText: boolean;
+      experimentalFeatures: boolean;
       cloudShare: boolean;
       autoCheckUpdates: boolean;
       includePrerelease: boolean;
@@ -40,13 +42,6 @@ export type Settings = {
     Tags: { items: HomeworkTag[] };
   };
 };
-export type WebShareStatus = {
-  enabled: boolean;
-  phase: string;
-  publicUrl: string;
-  localUrl: string;
-  message: string;
-};
 export type CloudShareStatus = {
   enabled: boolean;
   phase: string;
@@ -59,7 +54,7 @@ export type SettingsPage =
   | "Subjects"
   | "Templates"
   | "Tags"
-  | "Experimental"
+  | "Cloud"
   | "Appearance"
   | "Updates"
   | "About";

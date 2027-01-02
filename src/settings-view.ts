@@ -1,5 +1,5 @@
 import { DEFAULT_TAG_COLOR, getTagTextColor, THEME_PALETTES } from "./settings-model";
-import type { CloudShareStatus, Settings, SettingsPage, WebShareStatus } from "./types";
+import type { CloudShareStatus, Settings, SettingsPage } from "./types";
 import { htmlEscape, icon } from "./ui";
 
 export type SettingsViewModel = {
@@ -13,7 +13,6 @@ export type SettingsViewModel = {
   updateAvailable: boolean;
   updateStatusMessage: string;
   subjectDialogOpen: string | null | undefined;
-  webShareStatus: WebShareStatus;
   cloudShareStatus: CloudShareStatus;
 };
 
@@ -23,25 +22,31 @@ const SETTINGS_PAGES: Array<[SettingsPage, string]> = [
   ["Subjects", "科目"],
   ["Templates", "模板"],
   ["Tags", "标签"],
-  ["Experimental", "实验性"],
+  ["Cloud", "云服务"],
   ["Updates", "更新"],
   ["About", "关于"],
 ];
 
 export function renderSettingsView(root: HTMLElement, model: SettingsViewModel): void {
-  const content = model.page === "Subjects"
+  const page = model.page === "Cloud" && !model.settings.Pages.Basic.experimentalFeatures
+    ? "Basic"
+    : model.page;
+  const pages = SETTINGS_PAGES.filter(([item]) => (
+    item !== "Cloud" || model.settings.Pages.Basic.experimentalFeatures
+  ));
+  const content = page === "Subjects"
     ? renderSubjectsPage(model)
-    : model.page === "Templates"
+    : page === "Templates"
       ? renderTemplatesPage(model)
-      : model.page === "Tags"
+      : page === "Tags"
         ? renderTagsPage(model)
-        : model.page === "Experimental"
-          ? renderExperimentalPage(model)
-          : model.page === "Appearance"
+        : page === "Cloud"
+          ? renderCloudPage(model)
+          : page === "Appearance"
             ? renderAppearancePage(model, true)
-            : model.page === "Updates"
+            : page === "Updates"
               ? renderUpdatesPage(model)
-              : model.page === "About"
+              : page === "About"
                 ? renderAboutPage(model)
                 : renderBasicPage(model);
   root.innerHTML = `
@@ -50,9 +55,9 @@ export function renderSettingsView(root: HTMLElement, model: SettingsViewModel):
       <header class="settings-banner"><h1>应用设置</h1><span>作业板</span></header>
       <div class="settings-layout">
         <nav class="settings-nav" aria-label="设置页面">
-          ${SETTINGS_PAGES.map(([page, label]) => `<button class="settings-nav-item ${model.page === page ? "selected" : ""}" data-page="${page}">${label}</button>`).join("")}
+          ${pages.map(([item, label]) => `<button class="settings-nav-item ${page === item ? "selected" : ""}" data-page="${item}">${label}</button>`).join("")}
         </nav>
-        <section class="settings-content" data-page="${model.page}">${content}</section>
+        <section class="settings-content" data-page="${page}">${content}</section>
       </div>
       ${renderSubjectDialog(model.settings, model.subjectDialogOpen)}
       <div id="toast" class="toast settings-toast" role="status" aria-live="polite"></div>
@@ -124,12 +129,15 @@ function renderBasicPage(model: SettingsViewModel): string {
     <div class="settings-card toggle-card"><span class="setting-icon">${icon("pin")}</span><div class="setting-copy"><strong>窗口置底</strong><span>作业板固定在桌面底层，不会遮挡其他窗口。</span></div><span class="setting-fixed-value">始终开启</span></div>
     <div class="settings-card toggle-card"><span class="setting-icon">${icon("quick")}</span><div class="setting-copy"><strong>开机自启</strong><span>登录系统后自动启动作业板。</span></div><button class="toggle-switch ${model.autostartEnabled ? "on" : ""}" type="button" role="switch" aria-checked="${model.autostartEnabled}" aria-label="开机自启" data-action="toggle-autostart" ${model.isDesktop ? "" : "disabled"}><span></span></button></div>
     <label class="settings-card input-card"><span class="setting-icon">${icon("image")}</span><span class="setting-copy"><strong>窗口标题</strong><span>在作业板窗口上显示的标题。</span></span><input class="settings-inline-input" data-setting="windowTitle" maxlength="24" value="${htmlEscape(basic.windowTitle)}" aria-label="窗口标题"></label>
-    <div class="settings-card export-path-card"><span class="setting-icon">${icon("quick")}</span><div class="setting-copy"><strong>快捷导出图片路径</strong><span>点击右侧按钮选择图片保存目录；默认使用系统图片目录。</span></div><button class="settings-path-button" type="button" data-action="choose-export-path" title="选择快捷导出图片保存位置" aria-label="选择快捷导出图片保存位置">${icon("folder")}<span>选择文件夹</span></button></div>`;
+    <div class="settings-card export-path-card"><span class="setting-icon">${icon("quick")}</span><div class="setting-copy"><strong>快捷导出图片路径</strong><span>点击右侧按钮选择图片保存目录；默认使用系统图片目录。</span></div><button class="settings-path-button" type="button" data-action="choose-export-path" title="选择快捷导出图片保存位置" aria-label="选择快捷导出图片保存位置">${icon("folder")}<span>选择文件夹</span></button></div>
+    <div class="settings-card toggle-card"><span class="setting-icon">${icon("experiment")}</span><div class="setting-copy"><strong>实验性</strong><span>开启后显示“云服务”等实验性功能。实验性功能可能不稳定、存在缺陷或随时变更，请谨慎使用。</span></div><button class="toggle-switch ${basic.experimentalFeatures ? "on" : ""}" type="button" role="switch" aria-checked="${basic.experimentalFeatures}" aria-label="实验性" data-action="toggle-experimental"><span></span></button></div>`;
 }
 
 function renderInterfaceSettings(model: SettingsViewModel): string {
   const basic = model.settings.Pages.Basic;
   return `
+    <label class="settings-card range-card"><span class="setting-icon">${icon("layout")}</span><span class="setting-copy"><strong>底栏大小</strong><span>调整主界面底部圆形按钮和底栏的整体大小。</span></span><input type="range" min="80" max="140" step="5" value="${basic.footerScale}" data-setting="footerScale" aria-label="底栏大小"><output>${basic.footerScale}%</output></label>
+    <div class="settings-card toggle-card"><span class="setting-icon">${icon("list")}</span><div class="setting-copy"><strong>底栏显示文字</strong><span>开启后，底栏的“过期作业”“布置作业”和“返回作业”按钮会在图标右侧显示文字。</span></div><button class="toggle-switch ${basic.footerShowText ? "on" : ""}" type="button" role="switch" aria-checked="${basic.footerShowText}" aria-label="底栏显示文字" data-action="toggle-footer-text"><span></span></button></div>
     <div class="settings-card toggle-card"><span class="setting-icon">${icon("clock")}</span><div class="setting-copy"><strong>隐藏过期时间</strong><span>开启后，作业板主界面的科目卡片不再显示过期时间。</span></div><button class="toggle-switch ${basic.hideDueDate ? "on" : ""}" type="button" role="switch" aria-checked="${basic.hideDueDate}" aria-label="隐藏过期时间" data-action="toggle-hide-due"><span></span></button></div>
     <div class="settings-card toggle-card"><span class="setting-icon">${icon("list")}</span><div class="setting-copy"><strong>隐藏作业条数</strong><span>开启后，作业板主界面科目卡片右上角不再显示作业条数。</span></div><button class="toggle-switch ${basic.hideHomeworkCount ? "on" : ""}" type="button" role="switch" aria-checked="${basic.hideHomeworkCount}" aria-label="隐藏作业条数" data-action="toggle-homework-count"><span></span></button></div>
     <div class="settings-card toggle-card"><span class="setting-icon">${icon("layout")}</span><div class="setting-copy"><strong>固定板块宽度</strong><span>开启后，所有作业卡片保持固定宽度并排显示；关闭后，卡片会根据窗口宽度自动压缩或重新分配宽度。</span></div><button class="toggle-switch ${!basic.compactMode ? "on" : ""}" type="button" role="switch" aria-checked="${!basic.compactMode}" aria-label="固定板块宽度" data-action="toggle-compact-mode"><span></span></button></div>
@@ -137,81 +145,44 @@ function renderInterfaceSettings(model: SettingsViewModel): string {
     <div class="settings-card toggle-card"><span class="setting-icon">${icon("maximize")}</span><div class="setting-copy"><strong>关闭主界面窗口圆角</strong><span>开启后，主界面窗口四角变为直角；关闭时保持系统默认圆角。</span></div><button class="toggle-switch ${basic.disableWindowCorners ? "on" : ""}" type="button" role="switch" aria-checked="${basic.disableWindowCorners}" aria-label="关闭主界面窗口圆角" data-action="toggle-window-corners"><span></span></button></div>`;
 }
 
-function renderWebShareStatusCard(model: SettingsViewModel): string {
-  if (!model.settings.Pages.Basic.webShare) return "";
-  if (!model.isDesktop) {
-    return `<div class="settings-card web-share-status-card"><span class="setting-icon">${icon("link")}</span><div class="setting-copy"><strong>网页查看</strong><span>网页查看仅在桌面应用内可用。</span></div></div>`;
-  }
-  const status = model.webShareStatus && model.webShareStatus.enabled ? model.webShareStatus : null;
-  if (status && status.phase === "running" && status.publicUrl) {
-    return `<div class="settings-card web-share-status-card is-running">
-      <span class="setting-icon">${icon("link")}</span>
-      <div class="setting-copy"><strong>网页查看地址</strong><span>${htmlEscape(status.message || "可在手机或电脑浏览器中打开以下网址查看今日作业。")}</span></div>
-      <div class="web-share-url-row">
-        <input class="web-share-url-input" readonly value="${htmlEscape(status.publicUrl)}" aria-label="网页查看地址" data-web-share-url>
-        <button class="settings-path-button web-share-button" type="button" data-action="copy-web-share-url">复制</button>
-        <button class="settings-path-button web-share-button" type="button" data-action="open-web-share-url">打开</button>
-      </div>
-    </div>`;
-  }
-  if (status && status.phase === "error") {
-    return `<div class="settings-card web-share-status-card is-error">
-      <span class="setting-icon">${icon("link")}</span>
-      <div class="setting-copy"><strong>网页查看启动失败</strong><span>${htmlEscape(status.message || "请检查网络后重试。")}</span></div>
-      <div class="web-share-actions">
-        <button class="settings-path-button web-share-button" type="button" data-action="open-cloudflared-download">下载页面</button>
-        <button class="settings-path-button web-share-button" type="button" data-action="retry-web-share">重试</button>
-      </div>
-    </div>`;
-  }
-  const message = status?.message || "正在启动网页查看…";
-  return `<div class="settings-card web-share-status-card">
-    <span class="setting-icon">${icon("link")}</span>
-    <div class="setting-copy"><strong>正在准备网页查看</strong><span>${htmlEscape(message)}</span></div>
-    <span class="web-share-spinner" aria-hidden="true"></span>
-  </div>`;
-}
-
 function renderCloudShareStatusCard(model: SettingsViewModel): string {
   if (!model.settings.Pages.Basic.cloudShare) return "";
   if (!model.isDesktop) {
-    return `<div class="settings-card web-share-status-card"><span class="setting-icon">${icon("cloud")}</span><div class="setting-copy"><strong>云端快照查看</strong><span>云端快照查看仅在桌面应用内可用。</span></div></div>`;
+    return `<div class="settings-card cloud-share-status-card"><span class="setting-icon">${icon("cloud")}</span><div class="setting-copy"><strong>云端快照查看</strong><span>云端快照查看仅在桌面应用内可用。</span></div></div>`;
   }
   const status = model.cloudShareStatus && model.cloudShareStatus.enabled ? model.cloudShareStatus : null;
   if (status && status.phase === "running" && status.publicUrl) {
-    return `<div class="settings-card web-share-status-card is-running">
+    return `<div class="settings-card cloud-share-status-card is-running">
       <span class="setting-icon">${icon("cloud")}</span>
       <div class="setting-copy"><strong>云端快照查看地址</strong><span>${htmlEscape(status.message || "可在手机或电脑浏览器中打开以下固定网址查看今日作业。")}</span></div>
-      <div class="web-share-url-row">
-        <input class="web-share-url-input" readonly value="${htmlEscape(status.publicUrl)}" aria-label="云端快照查看地址" data-cloud-share-url>
-        <button class="settings-path-button web-share-button" type="button" data-action="copy-cloud-share-url">复制</button>
-        <button class="settings-path-button web-share-button" type="button" data-action="open-cloud-share-url">打开</button>
+      <div class="cloud-share-url-row">
+        <input class="cloud-share-url-input" readonly value="${htmlEscape(status.publicUrl)}" aria-label="云端快照查看地址" data-cloud-share-url>
+        <button class="settings-path-button cloud-share-button" type="button" data-action="copy-cloud-share-url">复制</button>
+        <button class="settings-path-button cloud-share-button" type="button" data-action="open-cloud-share-url">打开</button>
       </div>
     </div>`;
   }
   if (status && status.phase === "error") {
-    return `<div class="settings-card web-share-status-card is-error">
+    return `<div class="settings-card cloud-share-status-card is-error">
       <span class="setting-icon">${icon("cloud")}</span>
       <div class="setting-copy"><strong>云端快照同步失败</strong><span>${htmlEscape(status.message || "请检查网络后重试。")}</span></div>
-      <div class="web-share-actions">
-        <button class="settings-path-button web-share-button" type="button" data-action="retry-cloud-share">重试</button>
+      <div class="cloud-share-actions">
+        <button class="settings-path-button cloud-share-button" type="button" data-action="retry-cloud-share">重试</button>
       </div>
     </div>`;
   }
   const message = status?.message || "正在连接 Classworks KV…";
-  return `<div class="settings-card web-share-status-card">
+  return `<div class="settings-card cloud-share-status-card">
     <span class="setting-icon">${icon("cloud")}</span>
     <div class="setting-copy"><strong>正在准备云端快照</strong><span>${htmlEscape(message)}</span></div>
-    <span class="web-share-spinner" aria-hidden="true"></span>
+    <span class="cloud-share-spinner" aria-hidden="true"></span>
   </div>`;
 }
 
-function renderExperimentalPage(model: SettingsViewModel): string {
+function renderCloudPage(model: SettingsViewModel): string {
   const basic = model.settings.Pages.Basic;
   return `
-    <div class="settings-section-heading">${icon("experiment")}<h2>实验性</h2></div>
-    <div class="settings-card toggle-card"><span class="setting-icon">${icon("link")}</span><div class="setting-copy"><strong>网页查看</strong><span>开启后在本机生成只读作业网页并提供临时访问地址；优先使用 Cloudflare Tunnel，受限时会自动切换到使用系统 ssh 的备用通道。电脑需保持开机且联网，重启应用或切换通道后地址会变化。</span></div><button class="toggle-switch ${basic.webShare ? "on" : ""}" type="button" role="switch" aria-checked="${basic.webShare}" aria-label="网页查看" data-action="toggle-web-share" ${model.isDesktop ? "" : "disabled"}><span></span></button></div>
-    ${renderWebShareStatusCard(model)}
+    <div class="settings-section-heading">${icon("cloud")}<h2>云服务</h2><span class="experimental-badge">实验性</span></div>
     <div class="settings-card toggle-card"><span class="setting-icon">${icon("cloud")}</span><div class="setting-copy"><strong>云端快照查看</strong><span>开启后通过 Classworks KV 将作业板快照同步到固定网页地址，手机或电脑打开链接即可查看。无需账号，电脑需保持开机且联网；关闭或退出应用时会尝试删除云端快照。链接包含访问凭证，请勿公开转发。</span></div><button class="toggle-switch ${basic.cloudShare ? "on" : ""}" type="button" role="switch" aria-checked="${basic.cloudShare}" aria-label="云端快照查看" data-action="toggle-cloud-share" ${model.isDesktop ? "" : "disabled"}><span></span></button></div>
     ${renderCloudShareStatusCard(model)}
     ${basic.cloudShare ? `<div class="settings-note-card">提示：Classworks KV 为第三方公共服务，当前匿名设备模式会向查看页面发放可写令牌；任何获得链接的人都能读取、修改或删除云端快照，请勿公开转发链接或将其用于敏感内容。</div>` : ""}`;

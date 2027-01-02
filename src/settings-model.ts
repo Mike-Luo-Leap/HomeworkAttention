@@ -42,7 +42,9 @@ export const defaultSettings: Settings = {
       autoFontSize: false,
       disableWindowCorners: false,
       quickExportPath: "",
-      webShare: false,
+      footerScale: 100,
+      footerShowText: false,
+      experimentalFeatures: false,
       cloudShare: false,
       autoCheckUpdates: true,
       includePrerelease: false,
@@ -97,6 +99,8 @@ export function normalizeSettings(input: Partial<Settings> | null): Settings {
     : normalizeQuickPhrases([...legacyKeypad, ...DEFAULT_QUICK_PHRASES, ...storedQuickPhrases]);
   const zoom = Number(basic?.zoom ?? 100);
   const contentScale = Number(basic?.contentScale ?? 110);
+  const footerScale = Number(basic?.footerScale ?? 100);
+  const experimentalFeatures = basic?.experimentalFeatures === true;
   const boardOpacity = Number(basic?.boardOpacity ?? 100);
   const legacyPalette = typeof basic?.themeColor === "string"
     ? THEME_PALETTES.find((palette) => palette.top.toLowerCase() === basic.themeColor?.toLowerCase())
@@ -143,8 +147,10 @@ export function normalizeSettings(input: Partial<Settings> | null): Settings {
         autoFontSize: basic?.autoFontSize === true,
         disableWindowCorners: basic?.disableWindowCorners === true,
         quickExportPath: basic?.quickExportPath ?? "",
-        webShare: basic?.webShare === true,
-        cloudShare: basic?.cloudShare === true,
+        footerScale: Number.isFinite(footerScale) ? Math.min(140, Math.max(80, Math.round(footerScale / 5) * 5)) : 100,
+        footerShowText: basic?.footerShowText === true,
+        experimentalFeatures,
+        cloudShare: experimentalFeatures && basic?.cloudShare === true,
         autoCheckUpdates: basic?.autoCheckUpdates !== false,
         includePrerelease: basic?.includePrerelease === true,
         onboardingCompleted: basic?.onboardingCompleted !== false,

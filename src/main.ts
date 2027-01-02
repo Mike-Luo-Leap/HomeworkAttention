@@ -14,7 +14,7 @@ import { renderSettingsView, renderSubjectDialog } from "./settings-view";
 import { sanitizeRichHtml } from "./rich-text";
 import { compareVersions, getLatestReleaseVersion } from "./update-service";
 import { htmlEscape, icon } from "./ui";
-import type { CloudShareStatus, DataFile, HomeworkItem, HomeworkTag, Settings, SettingsPage, Subject, WebShareStatus } from "./types";
+import type { CloudShareStatus, DataFile, HomeworkItem, HomeworkTag, Settings, SettingsPage, Subject } from "./types";
 
 const SETTINGS_KEY = "homework-attention-settings";
 const HOMEWORK_KEY = "homework-attention-homework";
@@ -75,25 +75,17 @@ let lastBoardMetrics = "";
 let exportPreviewUrl = "";
 let exportPreviewPromise: Promise<void> | null = null;
 let exportPreviewFailed = false;
-let webShareStatus: WebShareStatus = {
-  enabled: false,
-  phase: "stopped",
-  publicUrl: "",
-  localUrl: "",
-  message: "",
-};
 let cloudShareStatus: CloudShareStatus = {
   enabled: false,
   phase: "stopped",
   publicUrl: "",
   message: "",
 };
-let webShareSnapshotTimer = 0;
+let shareSnapshotTimer = 0;
 let lastCloudShareSnapshot = "";
-let webShareSyncChain: Promise<void> = Promise.resolve();
 let cloudShareSyncChain: Promise<void> = Promise.resolve();
 const EXPIRED_VIEW_TIMEOUT_MS = 15000;
-const footerActionElements = new Map<string, HTMLElement>();
+const footerActionElements = new Map<string, { element: HTMLElement; footerUnit: string }>();
 let expiredViewTimeout = 0;
 let expiredViewActivityBound = false;
 const root = document.querySelector<HTMLElement>("#app");
@@ -306,7 +298,7 @@ function renderBoard(previousFooterRects?: Map<string, DOMRect>): void {
             <span class="subject-card-open">${icon("chevron")}</span>
           </button>`;
       }).join("")}</div>`
-    : `<div class="empty-board"><span class="empty-icon">${icon("pin")}</span><strong>${viewingExpired ? "没有过期作业" : "还没有作业"}</strong><span>${viewingExpired ? "过期作业会在这里保留一天。" : "点击底部“布置”给科目添加作业。"}</span></div>`;
+    : `<div class="empty-board"><span class="empty-icon">${icon("pin")}</span><strong>${viewingExpired ? "没有过期作业" : "还没有作业"}</strong><span>${viewingExpired ? "过期作业会在这里保留一天。" : "点击底部“+”给科目添加作业。"}</span></div>`;
 
   const zoom = basic.zoom / 100;
   const initialScale = basic.autoFontSize ? 110 : basic.contentScale;
@@ -314,8 +306,11 @@ function renderBoard(previousFooterRects?: Map<string, DOMRect>): void {
   const contentScale = initialScale / 100;
   const cardScale = Number((initialScale / 110).toFixed(4));
   const boardOpacity = Number((basic.boardOpacity / 100).toFixed(2));
+  const footerScale = Number((basic.footerScale / 100).toFixed(2));
+  const footerShowText = basic.footerShowText;
+  const footerLabelClass = footerShowText ? " has-label" : "";
   root.innerHTML = `
-    <main class="app-shell ${locked ? "is-locked" : "is-unlocked"} ${basic.hideDueDate ? "hide-due" : ""} ${basic.compactMode ? "is-compact" : ""} ${basic.autoFontSize ? "auto-font-enabled" : ""}" style="zoom:${zoom};--content-scale:${contentScale};--card-scale:${cardScale};--board-opacity:${boardOpacity}">
+    <main class="app-shell ${locked ? "is-locked" : "is-unlocked"} ${basic.hideDueDate ? "hide-due" : ""} ${basic.compactMode ? "is-compact" : ""} ${basic.autoFontSize ? "auto-font-enabled" : ""} ${viewingExpired ? "is-expired-view" : ""}" style="zoom:${zoom};--zoom-factor:${zoom};--content-scale:${contentScale};--card-scale:${cardScale};--board-opacity:${boardOpacity};--footer-scale:${footerScale}">
       <header class="titlebar">
         <div class="app-title" data-drag-handle>${htmlEscape(basic.windowTitle)}</div>
         <div class="titlebar-actions">
@@ -347,10 +342,10 @@ function renderBoard(previousFooterRects?: Map<string, DOMRect>): void {
             <small>作业内容编辑已暂停，点击右上角锁定按钮继续编辑。</small>
           </div>
         </div>` : ""}
-        <footer class="board-footer">
+        <footer class="board-footer${footerShowText ? " has-label-buttons" : ""}">
           ${locked ? `<div class="board-footer-actions"><div class="content-size-controls" aria-label="作业文字大小"><button class="auto-font-toggle" data-action="toggle-auto-font" aria-label="自动字体大小" aria-pressed="${basic.autoFontSize}" title="自动字体大小">A</button><button class="manual-size-button" data-action="content-smaller" aria-label="缩小作业文字" title="缩小作业文字">-</button><button class="manual-size-button" data-action="content-larger" aria-label="放大作业文字" title="放大作业文字">+</button></div>${viewingExpired
-            ? `<button class="add-homework expired-homework-toggle" data-action="toggle-expired">${icon("chevron")}<span>返回作业</span></button>`
-            : `<button class="expired-homework-toggle" data-action="toggle-expired"><span>过期作业</span></button><button class="add-homework" data-action="add">${icon("add")}<span>布置</span></button>`}</div>` : `<span class="move-hint">${icon("unlock")}窗口已解锁，拖动标题栏移动 · 内容编辑已暂停</span>`}
+            ? `<button class="expired-homework-toggle${footerLabelClass}" data-action="toggle-expired" aria-label="返回作业" title="返回作业" aria-pressed="true">${icon("back")}${footerShowText ? "<span>返回作业</span>" : ""}</button>`
+            : `<button class="expired-homework-toggle${footerLabelClass}" data-action="toggle-expired" aria-label="过期作业" title="过期作业" aria-pressed="false">${icon("clock")}${footerShowText ? "<span>过期作业</span>" : ""}</button><button class="add-homework${footerLabelClass}" data-action="add" aria-label="布置作业" title="布置作业">${icon("add")}${footerShowText ? "<span>布置作业</span>" : ""}</button>`}</div>` : `<span class="move-hint">${icon("unlock")}窗口已解锁，拖动标题栏移动 · 内容编辑已暂停</span>`}
         </footer>
       </div>
       <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -374,18 +369,24 @@ function captureFooterActions(): Map<string, DOMRect> {
     const action = element.dataset.action;
     if (!action) return;
     rects.set(action, element.getBoundingClientRect());
-    footerActionElements.set(action, element);
+    footerActionElements.set(action, {
+      element,
+      footerUnit: getComputedStyle(element).getPropertyValue("--footer-unit").trim(),
+    });
   });
   return rects;
 }
 
-function animateFooterActionExit(element: HTMLElement, rect: DOMRect): void {
+function animateFooterActionExit(element: HTMLElement, rect: DOMRect, footerUnit: string): void {
   if (typeof Element.prototype.animate !== "function") return;
   const zoom = settings.Pages.Basic.zoom / 100 || 1;
   const ghost = element.cloneNode(true) as HTMLElement;
   ghost.removeAttribute("data-action");
   ghost.setAttribute("aria-hidden", "true");
   ghost.tabIndex = -1;
+  // Ghosts are appended to <body>, so carry over the footer unit captured while
+  // the source was still attached to keep icons and text at the fitted size.
+  if (footerUnit) ghost.style.setProperty("--footer-unit", footerUnit);
   Object.assign(ghost.style, {
     position: "fixed",
     left: `${rect.left / zoom}px`,
@@ -477,8 +478,9 @@ function animateFooterActions(previous: Map<string, DOMRect>): void {
   const currentActions = new Set(actionElements
     .map((element) => element.dataset.action ?? "")
     .filter(Boolean));
-  // Returning from the expired view brings “+布置” back; the expanding button
-  // itself shifts the toggle back, so the toggle only swaps its label/icon.
+  // Returning from the expired view brings the circular add button back; the
+  // expanding button itself shifts the toggle back, so the toggle only swaps
+  // its icon.
   const returningFromExpired = !previous.has("add") && currentActions.has("add");
   actionElements.forEach((element) => {
     const action = element.dataset.action ?? "";
@@ -515,12 +517,12 @@ function animateFooterActions(previous: Map<string, DOMRect>): void {
       ], { duration: 240, delay: 40, easing: "cubic-bezier(0.22, 0.8, 0.25, 1)", fill: "backwards" });
     }
   });
-  // Buttons that disappeared during this render (e.g. “+布置” when switching
-  // to the expired view) collapse with the same transition as “- +”.
+  // Buttons that disappeared during this render (e.g. the add button when
+  // switching to the expired view) collapse with the same transition as “- +”.
   previous.forEach((rect, action) => {
     if (currentActions.has(action)) return;
-    const element = footerActionElements.get(action);
-    if (element) animateFooterActionExit(element, rect);
+    const entry = footerActionElements.get(action);
+    if (entry) animateFooterActionExit(entry.element, rect, entry.footerUnit);
   });
   footerActionElements.clear();
 }
@@ -1016,6 +1018,9 @@ let subjectDialogOpen: string | null | undefined;
 
 function renderSettings(): void {
   if (!root) return;
+  if (settingsPage === "Cloud" && !settings.Pages.Basic.experimentalFeatures) {
+    settingsPage = "Basic";
+  }
   boardResizeObserver?.disconnect();
   boardResizeObserver = null;
   const previousContent = root.querySelector<HTMLElement>(".settings-content");
@@ -1034,7 +1039,6 @@ function renderSettings(): void {
     updateAvailable,
     updateStatusMessage,
     subjectDialogOpen,
-    webShareStatus,
     cloudShareStatus,
   };
   if (onboardingActive) {
@@ -1784,7 +1788,7 @@ function attachSettingsEvents(): void {
         "Subjects",
         "Templates",
         "Tags",
-        "Experimental",
+        "Cloud",
         "Updates",
         "About",
       ];
@@ -1797,6 +1801,14 @@ function attachSettingsEvents(): void {
       event.stopPropagation();
       if (button instanceof HTMLAnchorElement) event.preventDefault();
       const action = button.dataset.action;
+      if (action === "toggle-experimental") {
+        void toggleExperimentalFeatures();
+        return;
+      }
+      if (action === "toggle-footer-text") {
+        void toggleFooterShowText();
+        return;
+      }
       if (action === "onboarding-previous") {
         onboardingStep = Math.max(0, onboardingStep - 1);
         renderSettings();
@@ -1826,33 +1838,6 @@ function attachSettingsEvents(): void {
         void toggleWindowCorners();
       } else if (action === "choose-export-path") {
         void chooseQuickExportPath();
-      } else if (action === "toggle-web-share") {
-        void toggleWebShare();
-      } else if (action === "copy-web-share-url") {
-        void (async () => {
-          const url = webShareStatus?.publicUrl;
-          if (!url) return;
-          const copied = await copyTextToClipboard(url);
-          showToast(copied ? "访问地址已复制" : "复制失败，请手动选择地址复制");
-        })();
-      } else if (action === "open-web-share-url") {
-        const url = webShareStatus?.publicUrl;
-        if (url) {
-          void openUrl(url).catch((error: unknown) => showToast(`打开网页失败：${String(error)}`));
-        }
-      } else if (action === "retry-web-share") {
-        webShareStatus = {
-          enabled: true,
-          phase: "starting",
-          publicUrl: "",
-          localUrl: "",
-          message: "正在重新启动网页查看…",
-        };
-        renderSettings();
-        void emit("web-share-retry").catch((error: unknown) => showToast(`重试失败：${String(error)}`));
-      } else if (action === "open-cloudflared-download") {
-        void openUrl("https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/")
-          .catch((error: unknown) => showToast(`打开下载页面失败：${String(error)}`));
       } else if (action === "toggle-cloud-share") {
         void toggleCloudShare();
       } else if (action === "copy-cloud-share-url") {
@@ -2249,6 +2234,56 @@ async function toggleHomeworkCount(): Promise<void> {
   }
 }
 
+async function toggleFooterShowText(): Promise<void> {
+  const previous = settings.Pages.Basic.footerShowText;
+  settings.Pages.Basic.footerShowText = !previous;
+  try {
+    await saveSettings();
+    renderSettings();
+  } catch (error) {
+    settings.Pages.Basic.footerShowText = previous;
+    renderSettings();
+    showToast(`保存设置失败：${String(error)}`);
+  }
+}
+
+async function toggleExperimentalFeatures(): Promise<void> {
+  const previous = settings.Pages.Basic.experimentalFeatures;
+  const previousCloudShare = settings.Pages.Basic.cloudShare;
+  const previousCloudShareStatus = cloudShareStatus;
+  if (!previous) {
+    const confirmed = await confirmAction(
+      "实验性功能可能不稳定、存在缺陷或随时变更，且可能影响正常使用。确定要开启实验性功能吗？",
+      { title: "开启实验性功能", confirmText: "开启" },
+    );
+    if (!confirmed) return;
+  }
+  const next = !previous;
+  settings.Pages.Basic.experimentalFeatures = next;
+  if (!next) {
+    settings.Pages.Basic.cloudShare = false;
+    cloudShareStatus = { enabled: false, phase: "stopped", publicUrl: "", message: "" };
+    if (settingsPage === "Cloud") settingsPage = "Basic";
+  }
+  try {
+    await saveSettings();
+    if (!next && isTauri()) {
+      try {
+        cloudShareStatus = await invoke<CloudShareStatus>("stop_cloud_share");
+      } catch (error) {
+        console.error("关闭云端快照失败", error);
+      }
+    }
+    renderSettings();
+  } catch (error) {
+    settings.Pages.Basic.experimentalFeatures = previous;
+    settings.Pages.Basic.cloudShare = previousCloudShare;
+    cloudShareStatus = previousCloudShareStatus;
+    renderSettings();
+    showToast(`保存设置失败：${String(error)}`);
+  }
+}
+
 async function chooseQuickExportPath(): Promise<void> {
   if (!isTauri()) {
     showToast("请在应用内选择快捷导出文件夹");
@@ -2334,37 +2369,8 @@ async function toggleWindowCorners(): Promise<void> {
   }
 }
 
-async function toggleWebShare(): Promise<void> {
-  if (!isTauri()) {
-    showToast("网页查看仅在桌面应用内可用");
-    return;
-  }
-  const previous = settings.Pages.Basic.webShare;
-  const previousStatus = webShareStatus;
-  const next = !previous;
-  settings.Pages.Basic.webShare = next;
-  webShareStatus = next
-    ? {
-        enabled: true,
-        phase: "starting",
-        publicUrl: "",
-        localUrl: "",
-        message: "正在启动网页查看…",
-      }
-    : { enabled: false, phase: "stopped", publicUrl: "", localUrl: "", message: "" };
-  try {
-    await saveSettings();
-    renderSettings();
-    if (next) showToast("正在启动网页查看…");
-  } catch (error) {
-    settings.Pages.Basic.webShare = previous;
-    webShareStatus = previousStatus;
-    renderSettings();
-    showToast(`保存设置失败：${String(error)}`);
-  }
-}
-
 async function toggleCloudShare(): Promise<void> {
+  if (!settings.Pages.Basic.experimentalFeatures) return;
   if (!isTauri()) {
     showToast("云端快照查看仅在桌面应用内可用");
     return;
@@ -2426,6 +2432,15 @@ async function updateSetting(input: HTMLInputElement): Promise<void> {
   const field = input.dataset.setting;
   if (field === "windowTitle") settings.Pages.Basic.windowTitle = input.value.trim() || "作业";
   if (field === "quickExportPath") settings.Pages.Basic.quickExportPath = input.value.trim();
+  if (field === "footerScale") {
+    const value = Number(input.value);
+    settings.Pages.Basic.footerScale = Number.isFinite(value)
+      ? Math.min(140, Math.max(80, Math.round(value / 5) * 5))
+      : 100;
+    input.value = String(settings.Pages.Basic.footerScale);
+    const output = input.parentElement?.querySelector("output");
+    if (output) output.textContent = `${settings.Pages.Basic.footerScale}%`;
+  }
   try {
     await saveSettings();
     if (field === "windowTitle") renderSettings();
@@ -2783,65 +2798,29 @@ function serializeShareSvg(): string {
 
 function scheduleShareSnapshotUpdate(): void {
   if (!isTauri() || viewMode !== null) return;
-  if (!settings.Pages.Basic.webShare && !settings.Pages.Basic.cloudShare) return;
-  window.clearTimeout(webShareSnapshotTimer);
-  webShareSnapshotTimer = window.setTimeout(() => {
-    if (!isTauri()) return;
-    const updateWeb = settings.Pages.Basic.webShare;
-    const updateCloud = settings.Pages.Basic.cloudShare;
-    if (!updateWeb && !updateCloud) return;
+  if (!settings.Pages.Basic.cloudShare) return;
+  window.clearTimeout(shareSnapshotTimer);
+  shareSnapshotTimer = window.setTimeout(() => {
+    if (!isTauri() || !settings.Pages.Basic.cloudShare) return;
     let svg = "";
     try {
       svg = serializeShareSvg();
     } catch (error) {
-      console.error("生成网页查看内容失败", error);
+      console.error("生成云端快照内容失败", error);
       return;
     }
     if (!svg) return;
     const title = settings.Pages.Basic.windowTitle;
-    if (updateWeb) {
-      void invoke("update_web_share_snapshot", { svg, title })
-        .catch((error: unknown) => console.error("更新网页查看内容失败", error));
-    }
-    if (updateCloud) {
-      const signature = `${title}\n${svg}`;
-      if (signature !== lastCloudShareSnapshot) {
-        lastCloudShareSnapshot = signature;
-        void invoke("update_cloud_share_snapshot", { svg, title })
-          .catch((error: unknown) => {
-            lastCloudShareSnapshot = "";
-            console.error("更新云端快照内容失败", error);
-          });
-      }
+    const signature = `${title}\n${svg}`;
+    if (signature !== lastCloudShareSnapshot) {
+      lastCloudShareSnapshot = signature;
+      void invoke("update_cloud_share_snapshot", { svg, title })
+        .catch((error: unknown) => {
+          lastCloudShareSnapshot = "";
+          console.error("更新云端快照内容失败", error);
+        });
     }
   }, 250);
-}
-
-function syncWebShare(force = false): void {
-  if (!isTauri() || viewMode !== null) return;
-  webShareSyncChain = webShareSyncChain.then(async () => {
-    try {
-      if (!settings.Pages.Basic.webShare) {
-        await invoke("stop_web_share");
-        return;
-      }
-      let svg = "";
-      try {
-        svg = serializeShareSvg();
-      } catch (error) {
-        console.error("生成网页查看内容失败", error);
-        return;
-      }
-      if (!svg) return;
-      await invoke<WebShareStatus>("start_web_share", {
-        svg,
-        title: settings.Pages.Basic.windowTitle,
-        force: force ? true : null,
-      });
-    } catch (error) {
-      console.error("同步网页查看失败", error);
-    }
-  });
 }
 
 function syncCloudShare(force = false): void {
@@ -3028,8 +3007,10 @@ async function initialize(): Promise<void> {
       || loadedSettings?.Pages?.Basic?.autoFontSize === undefined
       || (loadedSettings !== null && "minCardWidth" in (loadedSettings.Pages?.Basic ?? {}))
       || loadedSettings?.Pages?.Basic?.disableWindowCorners === undefined
-      || loadedSettings?.Pages?.Basic?.webShare === undefined
-      || loadedSettings?.Pages?.Basic?.cloudShare === undefined
+      || loadedSettings?.Pages?.Basic?.footerScale === undefined
+      || loadedSettings?.Pages?.Basic?.footerShowText === undefined
+      || loadedSettings?.Pages?.Basic?.experimentalFeatures === undefined
+      || loadedSettings?.Pages?.Basic?.cloudShare !== settings.Pages.Basic.cloudShare
       || loadedSettings?.Pages?.Basic?.autoCheckUpdates === undefined
       || loadedSettings?.Pages?.Basic?.includePrerelease === undefined
       || loadedSettings?.Pages?.Basic?.onboardingCompleted === undefined
@@ -3071,18 +3052,13 @@ async function initialize(): Promise<void> {
     } else if (viewMode === "settings") {
       if (isTauri()) {
         try {
-          await listen<WebShareStatus>("web-share-status", (event) => {
-            webShareStatus = event.payload;
-            if (settingsPage === "Experimental") renderSettings();
-          });
           await listen<CloudShareStatus>("cloud-share-status", (event) => {
             cloudShareStatus = event.payload;
-            if (settingsPage === "Experimental") renderSettings();
+            if (settingsPage === "Cloud") renderSettings();
           });
-          webShareStatus = await invoke<WebShareStatus>("get_web_share_status");
           cloudShareStatus = await invoke<CloudShareStatus>("get_cloud_share_status");
         } catch (error) {
-          console.error("读取网页查看状态失败", error);
+          console.error("读取云端快照状态失败", error);
         }
       }
       renderSettings();
@@ -3135,12 +3111,9 @@ async function initialize(): Promise<void> {
           showToast(`启动时检查更新失败：${String(error)}`);
         });
       }
-      syncWebShare();
       syncCloudShare();
       window.setInterval(() => {
-        if (settings.Pages.Basic.webShare || settings.Pages.Basic.cloudShare) {
-          scheduleShareSnapshotUpdate();
-        }
+        if (settings.Pages.Basic.cloudShare) scheduleShareSnapshotUpdate();
       }, 60_000);
     }
   } catch (error) {
@@ -3215,7 +3188,6 @@ async function listenForPopupUpdates(): Promise<void> {
       }
       homework = nextHomework;
       renderBoard();
-      if (settings.Pages.Basic.webShare) syncWebShare();
       if (settings.Pages.Basic.cloudShare) syncCloudShare();
     });
     await listen("settings-changed", async () => {
@@ -3223,11 +3195,7 @@ async function listenForPopupUpdates(): Promise<void> {
       applyTheme();
       await applyWindowSettings();
       renderBoard();
-      syncWebShare();
       syncCloudShare();
-    });
-    await listen("web-share-retry", () => {
-      if (settings.Pages.Basic.webShare) syncWebShare(true);
     });
     await listen("cloud-share-retry", () => {
       if (settings.Pages.Basic.cloudShare) syncCloudShare(true);
