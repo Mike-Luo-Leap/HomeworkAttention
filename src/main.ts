@@ -14,7 +14,7 @@ import { renderSettingsView, renderSubjectDialog } from "./settings-view";
 import { sanitizeRichHtml } from "./rich-text";
 import { compareVersions, getLatestReleaseVersion } from "./update-service";
 import { htmlEscape, icon } from "./ui";
-import type { DataFile, HomeworkItem, HomeworkTag, Settings, SettingsPage, Subject, WebShareStatus } from "./types";
+import type { CloudShareStatus, DataFile, HomeworkItem, HomeworkTag, Settings, SettingsPage, Subject, WebShareStatus } from "./types";
 
 const SETTINGS_KEY = "homework-attention-settings";
 const HOMEWORK_KEY = "homework-attention-homework";
@@ -82,8 +82,16 @@ let webShareStatus: WebShareStatus = {
   localUrl: "",
   message: "",
 };
+let cloudShareStatus: CloudShareStatus = {
+  enabled: false,
+  phase: "stopped",
+  publicUrl: "",
+  message: "",
+};
 let webShareSnapshotTimer = 0;
+let lastCloudShareSnapshot = "";
 let webShareSyncChain: Promise<void> = Promise.resolve();
+let cloudShareSyncChain: Promise<void> = Promise.resolve();
 const EXPIRED_VIEW_TIMEOUT_MS = 15000;
 const footerActionElements = new Map<string, HTMLElement>();
 let expiredViewTimeout = 0;
@@ -356,7 +364,7 @@ function renderBoard(previousFooterRects?: Map<string, DOMRect>): void {
   applyWindowSettings().catch((error: unknown) => showToast(`窗口设置失败：${String(error)}`));
   scheduleExpiredViewAutoReturn();
   if (previousFooterRects) animateFooterActions(previousFooterRects);
-  scheduleWebShareSnapshotUpdate();
+  scheduleShareSnapshotUpdate();
 }
 
 function captureFooterActions(): Map<string, DOMRect> {
@@ -1027,6 +1035,7 @@ function renderSettings(): void {
     updateStatusMessage,
     subjectDialogOpen,
     webShareStatus,
+    cloudShareStatus,
   };
   if (onboardingActive) {
     renderOnboardingView(root, {
@@ -1844,6 +1853,29 @@ function attachSettingsEvents(): void {
       } else if (action === "open-cloudflared-download") {
         void openUrl("https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/")
           .catch((error: unknown) => showToast(`打开下载页面失败：${String(error)}`));
+      } else if (action === "toggle-cloud-share") {
+        void toggleCloudShare();
+      } else if (action === "copy-cloud-share-url") {
+        void (async () => {
+          const url = cloudShareStatus?.publicUrl;
+          if (!url) return;
+          const copied = await copyTextToClipboard(url);
+          showToast(copied ? "访问地址已复制" : "复制失败，请手动选择地址复制");
+        })();
+      } else if (action === "open-cloud-share-url") {
+        const url = cloudShareStatus?.publicUrl;
+        if (url) {
+          void openUrl(url).catch((error: unknown) => showToast(`打开网页失败：${String(error)}`));
+        }
+      } else if (action === "retry-cloud-share") {
+        cloudShareStatus = {
+          enabled: true,
+          phase: "starting",
+          publicUrl: "",
+          message: "正在重新连接 Classworks KV…",
+        };
+        renderSettings();
+        void emit("cloud-share-retry").catch((error: unknown) => showToast(`重试失败：${String(error)}`));
       } else if (action === "toggle-auto-update") {
         void toggleAutoCheckUpdates();
       } else if (action === "toggle-prerelease") {
@@ -2332,6 +2364,35 @@ async function toggleWebShare(): Promise<void> {
   }
 }
 
+async function toggleCloudShare(): Promise<void> {
+  if (!isTauri()) {
+    showToast("云端快照查看仅在桌面应用内可用");
+    return;
+  }
+  const previous = settings.Pages.Basic.cloudShare;
+  const previousStatus = cloudShareStatus;
+  const next = !previous;
+  settings.Pages.Basic.cloudShare = next;
+  cloudShareStatus = next
+    ? {
+        enabled: true,
+        phase: "starting",
+        publicUrl: "",
+        message: "正在连接 Classworks KV…",
+      }
+    : { enabled: false, phase: "stopped", publicUrl: "", message: "" };
+  try {
+    await saveSettings();
+    renderSettings();
+    if (next) showToast("正在启动云端快照查看…");
+  } catch (error) {
+    settings.Pages.Basic.cloudShare = previous;
+    cloudShareStatus = previousStatus;
+    renderSettings();
+    showToast(`保存设置失败：${String(error)}`);
+  }
+}
+
 async function toggleAutoCheckUpdates(): Promise<void> {
   const previous = settings.Pages.Basic.autoCheckUpdates;
   settings.Pages.Basic.autoCheckUpdates = !previous;
@@ -2712,24 +2773,46 @@ async function toggleMaximizeWindow(): Promise<void> {
   }
 }
 
-function scheduleWebShareSnapshotUpdate(): void {
+function serializeShareSvg(): string {
+  return serializeBoardSvg(settings, homework, {
+    viewingExpired,
+    selectedExpiredDate,
+    showTodayOnly: true,
+  });
+}
+
+function scheduleShareSnapshotUpdate(): void {
   if (!isTauri() || viewMode !== null) return;
-  if (!settings.Pages.Basic.webShare) return;
+  if (!settings.Pages.Basic.webShare && !settings.Pages.Basic.cloudShare) return;
   window.clearTimeout(webShareSnapshotTimer);
   webShareSnapshotTimer = window.setTimeout(() => {
-    if (!isTauri() || !settings.Pages.Basic.webShare) return;
+    if (!isTauri()) return;
+    const updateWeb = settings.Pages.Basic.webShare;
+    const updateCloud = settings.Pages.Basic.cloudShare;
+    if (!updateWeb && !updateCloud) return;
+    let svg = "";
     try {
-      const svg = serializeBoardSvg(settings, homework, {
-        viewingExpired,
-        selectedExpiredDate,
-        showTodayOnly: true,
-      });
-      void invoke("update_web_share_snapshot", {
-        svg,
-        title: settings.Pages.Basic.windowTitle,
-      }).catch((error: unknown) => console.error("更新网页查看内容失败", error));
+      svg = serializeShareSvg();
     } catch (error) {
       console.error("生成网页查看内容失败", error);
+      return;
+    }
+    if (!svg) return;
+    const title = settings.Pages.Basic.windowTitle;
+    if (updateWeb) {
+      void invoke("update_web_share_snapshot", { svg, title })
+        .catch((error: unknown) => console.error("更新网页查看内容失败", error));
+    }
+    if (updateCloud) {
+      const signature = `${title}\n${svg}`;
+      if (signature !== lastCloudShareSnapshot) {
+        lastCloudShareSnapshot = signature;
+        void invoke("update_cloud_share_snapshot", { svg, title })
+          .catch((error: unknown) => {
+            lastCloudShareSnapshot = "";
+            console.error("更新云端快照内容失败", error);
+          });
+      }
     }
   }, 250);
 }
@@ -2744,11 +2827,7 @@ function syncWebShare(force = false): void {
       }
       let svg = "";
       try {
-        svg = serializeBoardSvg(settings, homework, {
-          viewingExpired,
-          selectedExpiredDate,
-          showTodayOnly: true,
-        });
+        svg = serializeShareSvg();
       } catch (error) {
         console.error("生成网页查看内容失败", error);
         return;
@@ -2761,6 +2840,35 @@ function syncWebShare(force = false): void {
       });
     } catch (error) {
       console.error("同步网页查看失败", error);
+    }
+  });
+}
+
+function syncCloudShare(force = false): void {
+  if (!isTauri() || viewMode !== null) return;
+  cloudShareSyncChain = cloudShareSyncChain.then(async () => {
+    try {
+      if (!settings.Pages.Basic.cloudShare) {
+        await invoke("stop_cloud_share");
+        return;
+      }
+      let svg = "";
+      try {
+        svg = serializeShareSvg();
+      } catch (error) {
+        console.error("生成云端快照内容失败", error);
+        return;
+      }
+      if (!svg) return;
+      const title = settings.Pages.Basic.windowTitle;
+      await invoke<CloudShareStatus>("start_cloud_share", {
+        svg,
+        title,
+        force: force ? true : null,
+      });
+      lastCloudShareSnapshot = `${title}\n${svg}`;
+    } catch (error) {
+      console.error("同步云端快照失败", error);
     }
   });
 }
@@ -2921,6 +3029,7 @@ async function initialize(): Promise<void> {
       || (loadedSettings !== null && "minCardWidth" in (loadedSettings.Pages?.Basic ?? {}))
       || loadedSettings?.Pages?.Basic?.disableWindowCorners === undefined
       || loadedSettings?.Pages?.Basic?.webShare === undefined
+      || loadedSettings?.Pages?.Basic?.cloudShare === undefined
       || loadedSettings?.Pages?.Basic?.autoCheckUpdates === undefined
       || loadedSettings?.Pages?.Basic?.includePrerelease === undefined
       || loadedSettings?.Pages?.Basic?.onboardingCompleted === undefined
@@ -2966,7 +3075,12 @@ async function initialize(): Promise<void> {
             webShareStatus = event.payload;
             if (settingsPage === "Experimental") renderSettings();
           });
+          await listen<CloudShareStatus>("cloud-share-status", (event) => {
+            cloudShareStatus = event.payload;
+            if (settingsPage === "Experimental") renderSettings();
+          });
           webShareStatus = await invoke<WebShareStatus>("get_web_share_status");
+          cloudShareStatus = await invoke<CloudShareStatus>("get_cloud_share_status");
         } catch (error) {
           console.error("读取网页查看状态失败", error);
         }
@@ -3022,8 +3136,11 @@ async function initialize(): Promise<void> {
         });
       }
       syncWebShare();
+      syncCloudShare();
       window.setInterval(() => {
-        if (settings.Pages.Basic.webShare) scheduleWebShareSnapshotUpdate();
+        if (settings.Pages.Basic.webShare || settings.Pages.Basic.cloudShare) {
+          scheduleShareSnapshotUpdate();
+        }
       }, 60_000);
     }
   } catch (error) {
@@ -3099,6 +3216,7 @@ async function listenForPopupUpdates(): Promise<void> {
       homework = nextHomework;
       renderBoard();
       if (settings.Pages.Basic.webShare) syncWebShare();
+      if (settings.Pages.Basic.cloudShare) syncCloudShare();
     });
     await listen("settings-changed", async () => {
       settings = normalizeSettings(await readFile<Partial<Settings>>("Settings.json", SETTINGS_KEY));
@@ -3106,9 +3224,13 @@ async function listenForPopupUpdates(): Promise<void> {
       await applyWindowSettings();
       renderBoard();
       syncWebShare();
+      syncCloudShare();
     });
     await listen("web-share-retry", () => {
       if (settings.Pages.Basic.webShare) syncWebShare(true);
+    });
+    await listen("cloud-share-retry", () => {
+      if (settings.Pages.Basic.cloudShare) syncCloudShare(true);
     });
   } catch (error) {
     showToast(`无法同步弹出窗口的更改：${String(error)}`);

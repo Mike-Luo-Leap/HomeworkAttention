@@ -1,5 +1,5 @@
 import { DEFAULT_TAG_COLOR, getTagTextColor, THEME_PALETTES } from "./settings-model";
-import type { Settings, SettingsPage, WebShareStatus } from "./types";
+import type { CloudShareStatus, Settings, SettingsPage, WebShareStatus } from "./types";
 import { htmlEscape, icon } from "./ui";
 
 export type SettingsViewModel = {
@@ -14,6 +14,7 @@ export type SettingsViewModel = {
   updateStatusMessage: string;
   subjectDialogOpen: string | null | undefined;
   webShareStatus: WebShareStatus;
+  cloudShareStatus: CloudShareStatus;
 };
 
 const SETTINGS_PAGES: Array<[SettingsPage, string]> = [
@@ -171,12 +172,49 @@ function renderWebShareStatusCard(model: SettingsViewModel): string {
   </div>`;
 }
 
+function renderCloudShareStatusCard(model: SettingsViewModel): string {
+  if (!model.settings.Pages.Basic.cloudShare) return "";
+  if (!model.isDesktop) {
+    return `<div class="settings-card web-share-status-card"><span class="setting-icon">${icon("cloud")}</span><div class="setting-copy"><strong>云端快照查看</strong><span>云端快照查看仅在桌面应用内可用。</span></div></div>`;
+  }
+  const status = model.cloudShareStatus && model.cloudShareStatus.enabled ? model.cloudShareStatus : null;
+  if (status && status.phase === "running" && status.publicUrl) {
+    return `<div class="settings-card web-share-status-card is-running">
+      <span class="setting-icon">${icon("cloud")}</span>
+      <div class="setting-copy"><strong>云端快照查看地址</strong><span>${htmlEscape(status.message || "可在手机或电脑浏览器中打开以下固定网址查看今日作业。")}</span></div>
+      <div class="web-share-url-row">
+        <input class="web-share-url-input" readonly value="${htmlEscape(status.publicUrl)}" aria-label="云端快照查看地址" data-cloud-share-url>
+        <button class="settings-path-button web-share-button" type="button" data-action="copy-cloud-share-url">复制</button>
+        <button class="settings-path-button web-share-button" type="button" data-action="open-cloud-share-url">打开</button>
+      </div>
+    </div>`;
+  }
+  if (status && status.phase === "error") {
+    return `<div class="settings-card web-share-status-card is-error">
+      <span class="setting-icon">${icon("cloud")}</span>
+      <div class="setting-copy"><strong>云端快照同步失败</strong><span>${htmlEscape(status.message || "请检查网络后重试。")}</span></div>
+      <div class="web-share-actions">
+        <button class="settings-path-button web-share-button" type="button" data-action="retry-cloud-share">重试</button>
+      </div>
+    </div>`;
+  }
+  const message = status?.message || "正在连接 Classworks KV…";
+  return `<div class="settings-card web-share-status-card">
+    <span class="setting-icon">${icon("cloud")}</span>
+    <div class="setting-copy"><strong>正在准备云端快照</strong><span>${htmlEscape(message)}</span></div>
+    <span class="web-share-spinner" aria-hidden="true"></span>
+  </div>`;
+}
+
 function renderExperimentalPage(model: SettingsViewModel): string {
   const basic = model.settings.Pages.Basic;
   return `
     <div class="settings-section-heading">${icon("experiment")}<h2>实验性</h2></div>
     <div class="settings-card toggle-card"><span class="setting-icon">${icon("link")}</span><div class="setting-copy"><strong>网页查看</strong><span>开启后在本机生成只读作业网页并提供临时访问地址；优先使用 Cloudflare Tunnel，受限时会自动切换到使用系统 ssh 的备用通道。电脑需保持开机且联网，重启应用或切换通道后地址会变化。</span></div><button class="toggle-switch ${basic.webShare ? "on" : ""}" type="button" role="switch" aria-checked="${basic.webShare}" aria-label="网页查看" data-action="toggle-web-share" ${model.isDesktop ? "" : "disabled"}><span></span></button></div>
-    ${renderWebShareStatusCard(model)}`;
+    ${renderWebShareStatusCard(model)}
+    <div class="settings-card toggle-card"><span class="setting-icon">${icon("cloud")}</span><div class="setting-copy"><strong>云端快照查看</strong><span>开启后通过 Classworks KV 将作业板快照同步到固定网页地址，手机或电脑打开链接即可查看。无需账号，电脑需保持开机且联网；关闭或退出应用时会尝试删除云端快照。链接包含访问凭证，请勿公开转发。</span></div><button class="toggle-switch ${basic.cloudShare ? "on" : ""}" type="button" role="switch" aria-checked="${basic.cloudShare}" aria-label="云端快照查看" data-action="toggle-cloud-share" ${model.isDesktop ? "" : "disabled"}><span></span></button></div>
+    ${renderCloudShareStatusCard(model)}
+    ${basic.cloudShare ? `<div class="settings-note-card">提示：Classworks KV 为第三方公共服务，当前匿名设备模式会向查看页面发放可写令牌；任何获得链接的人都能读取、修改或删除云端快照，请勿公开转发链接或将其用于敏感内容。</div>` : ""}`;
 }
 
 export function renderSubjectsPage(model: SettingsViewModel): string {

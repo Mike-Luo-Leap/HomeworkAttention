@@ -1,0 +1,566 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src https://kv-service.wuyuan.dev; img-src blob: data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="color-scheme" content="light dark">
+<title>作业板 · 云端快照</title>
+<style>
+  :root {
+    font-family: "Segoe UI", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif;
+    color-scheme: light;
+    --page-bg: #edf4fc;
+    --page-glow: #dcebfb;
+    --card: #ffffff;
+    --card-soft: #f5f9fe;
+    --text: #1d2f3f;
+    --muted: #687b8c;
+    --border: #d8e5f1;
+    --accent: #0878d1;
+    --accent-soft: #e2f1fd;
+    --ok-bg: #e2f6ea;
+    --ok-text: #16643b;
+    --error-bg: #fdecec;
+    --error-text: #9b2c2c;
+    --warning-bg: #fff5e6;
+    --warning-text: #8a5310;
+    --shadow: 0 14px 40px rgb(28 72 112 / 12%);
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --page-bg: #0e1925;
+      --page-glow: #142b3f;
+      --card: #162535;
+      --card-soft: #1b2e41;
+      --text: #e6eff7;
+      --muted: #96aabc;
+      --border: #284156;
+      --accent: #5ab0f2;
+      --accent-soft: #183a55;
+      --ok-bg: #153a2a;
+      --ok-text: #8fe0b2;
+      --error-bg: #431f24;
+      --error-text: #ffb1b1;
+      --warning-bg: #3d2d16;
+      --warning-text: #ffd18a;
+      --shadow: 0 16px 44px rgb(0 0 0 / 34%);
+    }
+  }
+  * { box-sizing: border-box; }
+  html { min-height: 100%; background: var(--page-bg); }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    padding: 22px 14px 36px;
+    background:
+      radial-gradient(900px 360px at 50% -140px, var(--page-glow), transparent 70%),
+      var(--page-bg);
+    color: var(--text);
+  }
+  .shell { width: min(100%, 920px); margin: 0 auto; }
+  .topbar {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px 18px;
+    flex-wrap: wrap;
+    margin-bottom: 14px;
+    padding: 4px 4px 0;
+  }
+  .brand { min-width: 0; }
+  .eyebrow {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-bottom: 5px;
+    color: var(--accent);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+  }
+  .eyebrow-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--accent);
+    box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 16%, transparent);
+  }
+  h1 {
+    margin: 0;
+    overflow-wrap: anywhere;
+    font-size: clamp(21px, 4.6vw, 28px);
+    line-height: 1.25;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+  .meta { margin-top: 5px; color: var(--muted); font-size: 12.5px; line-height: 1.5; }
+  .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .status {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-height: 30px;
+    padding: 4px 11px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--card-soft);
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.35;
+  }
+  .status::before {
+    width: 7px;
+    height: 7px;
+    flex: 0 0 7px;
+    border-radius: 999px;
+    background: currentColor;
+    content: "";
+    opacity: 0.65;
+  }
+  .status.is-ok { border-color: transparent; background: var(--ok-bg); color: var(--ok-text); }
+  .status.is-error { border-color: transparent; background: var(--error-bg); color: var(--error-text); }
+  .status.is-waiting { border-color: transparent; background: var(--warning-bg); color: var(--warning-text); }
+  .retry-button {
+    min-height: 30px;
+    padding: 4px 11px;
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    background: var(--card);
+    color: var(--text);
+    cursor: pointer;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+  }
+  .retry-button:hover { border-color: var(--accent); color: var(--accent); }
+  .retry-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .retry-button[disabled] { cursor: default; opacity: 0.55; }
+  .notice {
+    display: none;
+    margin-bottom: 12px;
+    padding: 10px 13px;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    background: var(--warning-bg);
+    color: var(--warning-text);
+    font-size: 12.5px;
+    line-height: 1.6;
+  }
+  .notice.is-visible { display: block; }
+  .notice.is-error { background: var(--error-bg); color: var(--error-text); }
+  .board-card {
+    padding: 12px;
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    background: var(--card);
+    box-shadow: var(--shadow);
+  }
+  .board-frame {
+    display: flex;
+    justify-content: center;
+    overflow: hidden;
+    border-radius: 10px;
+  }
+  .board-frame.is-zoomed { display: block; overflow: auto; }
+  .board-image {
+    display: block;
+    width: auto;
+    max-width: 100%;
+    height: auto;
+    border-radius: 10px;
+    background: var(--card-soft);
+    cursor: zoom-in;
+  }
+  .board-frame.is-zoomed .board-image {
+    width: 720px;
+    max-width: none;
+    cursor: zoom-out;
+  }
+  .board-image[hidden] { display: none; }
+  .placeholder {
+    display: flex;
+    min-height: 250px;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    padding: 28px 18px;
+    border-radius: 10px;
+    background: var(--card-soft);
+    color: var(--muted);
+    text-align: center;
+  }
+  .placeholder[hidden] { display: none; }
+  .placeholder strong { color: var(--text); font-size: 16px; }
+  .placeholder span { max-width: 480px; font-size: 12.5px; line-height: 1.65; }
+  .loading-dots { display: inline-flex; gap: 4px; margin-bottom: 4px; }
+  .loading-dots[hidden] { display: none; }
+  .loading-dots i {
+    width: 6px;
+    height: 6px;
+    border-radius: 999px;
+    background: var(--accent);
+    animation: dot 1s infinite ease-in-out;
+  }
+  .loading-dots i:nth-child(2) { animation-delay: 0.14s; }
+  .loading-dots i:nth-child(3) { animation-delay: 0.28s; }
+  @keyframes dot {
+    0%, 80%, 100% { opacity: 0.25; transform: translateY(0); }
+    40% { opacity: 1; transform: translateY(-3px); }
+  }
+  .footer {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px 14px;
+    flex-wrap: wrap;
+    margin-top: 12px;
+    padding: 0 4px;
+    color: var(--muted);
+    font-size: 11.5px;
+    line-height: 1.55;
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .loading-dots i { animation: none; }
+  }
+  @media (max-width: 520px) {
+    body { padding: 16px 10px 26px; }
+    .topbar { padding: 2px 2px 0; }
+    .board-card { padding: 8px; border-radius: 13px; }
+    .board-image { border-radius: 8px; }
+    .board-frame { border-radius: 8px; }
+    .footer { padding: 0 2px; }
+  }
+</style>
+</head>
+<body>
+<main class="shell" id="shell">
+  <header class="topbar">
+    <div class="brand">
+      <div class="eyebrow"><span class="eyebrow-dot"></span>HomeworkAttention · 作业板</div>
+      <h1 id="boardTitle">云端快照</h1>
+      <div class="meta" id="meta">正在读取快照配置…</div>
+    </div>
+    <div class="top-actions">
+      <span class="status" id="status" role="status" aria-live="polite">正在连接</span>
+      <button class="retry-button" id="retryButton" type="button" aria-label="立即刷新">刷新</button>
+    </div>
+  </header>
+  <div class="notice" id="notice" role="alert"></div>
+  <section class="board-card" aria-label="今日作业">
+    <div class="board-frame" id="boardFrame">
+      <img class="board-image" id="boardImage" alt="今日作业" hidden>
+      <div class="placeholder" id="placeholder">
+        <span class="loading-dots" id="loadingDots"><i></i><i></i><i></i></span>
+        <strong id="placeholderTitle">正在连接 Classworks KV</strong>
+        <span id="placeholderDetail">首次加载可能需要几秒钟，请稍候。</span>
+      </div>
+    </div>
+  </section>
+  <footer class="footer">
+    <span>数据由 Classworks KV 提供 · 页面每 5 秒自动刷新</span>
+    <span id="zoomHint" hidden>点击作业图可放大或还原</span>
+  </footer>
+</main>
+<script>
+(function () {
+  "use strict";
+
+  var KV_BASE = "https://kv-service.wuyuan.dev";
+  var POLL_INTERVAL = 5000;
+  var params = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+  var config = {
+    namespace: (params.get("ns") || "").trim(),
+    appId: (params.get("app") || "").trim(),
+    key: (params.get("key") || "").trim()
+  };
+
+  var els = {
+    title: document.getElementById("boardTitle"),
+    meta: document.getElementById("meta"),
+    status: document.getElementById("status"),
+    retry: document.getElementById("retryButton"),
+    notice: document.getElementById("notice"),
+    frame: document.getElementById("boardFrame"),
+    image: document.getElementById("boardImage"),
+    placeholder: document.getElementById("placeholder"),
+    loadingDots: document.getElementById("loadingDots"),
+    placeholderTitle: document.getElementById("placeholderTitle"),
+    placeholderDetail: document.getElementById("placeholderDetail"),
+    zoomHint: document.getElementById("zoomHint")
+  };
+
+  var token = null;
+  var boardUrl = "";
+  var lastSignature = "";
+  var lastUpdatedAt = null;
+  var hasBoard = false;
+  var inflight = false;
+  var again = false;
+  var runId = 0;
+  var stale = {};
+  var pollTimer = 0;
+  var statusTimer = 0;
+
+  function setStatus(text, kind) {
+    els.status.textContent = text;
+    els.status.className = "status" + (kind ? " is-" + kind : "");
+  }
+
+  function showNotice(text, isError) {
+    if (!text) {
+      els.notice.textContent = "";
+      els.notice.className = "notice";
+      return;
+    }
+    els.notice.textContent = text;
+    els.notice.className = "notice is-visible" + (isError ? " is-error" : "");
+  }
+
+  function showPlaceholder(title, detail, loading) {
+    els.placeholderTitle.textContent = title;
+    els.placeholderDetail.textContent = detail;
+    els.loadingDots.hidden = !loading;
+    els.placeholder.hidden = false;
+  }
+
+  function hidePlaceholder() {
+    els.placeholder.hidden = true;
+  }
+
+  function formatTime(value) {
+    var date = new Date(value);
+    if (isNaN(date.getTime())) return "";
+    var now = new Date();
+    var pad = function (number) { return String(number).padStart(2, "0"); };
+    var time = pad(date.getHours()) + ":" + pad(date.getMinutes()) + ":" + pad(date.getSeconds());
+    if (date.toDateString() === now.toDateString()) return "今天 " + time;
+    return date.getFullYear() + "/" + pad(date.getMonth() + 1) + "/" + pad(date.getDate()) + " " + time;
+  }
+
+  function refreshMeta() {
+    if (lastUpdatedAt === null) return;
+    var time = formatTime(lastUpdatedAt);
+    if (!time) return;
+    var seconds = Math.max(0, Math.floor((Date.now() - lastUpdatedAt) / 1000));
+    var relative = seconds < 10 ? "刚刚" : seconds < 60 ? seconds + " 秒前" : Math.floor(seconds / 60) + " 分钟前";
+    els.meta.textContent = "最后同步：" + time + "（" + relative + "）";
+  }
+
+  function setBoardImage(svg) {
+    var blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
+    var nextUrl = URL.createObjectURL(blob);
+    var previousUrl = boardUrl;
+    boardUrl = nextUrl;
+    els.image.onload = function () {
+      els.image.hidden = false;
+      hidePlaceholder();
+      els.zoomHint.hidden = false;
+      if (previousUrl) URL.revokeObjectURL(previousUrl);
+    };
+    els.image.onerror = function () {
+      URL.revokeObjectURL(nextUrl);
+      if (boardUrl === nextUrl) boardUrl = "";
+      lastSignature = "";
+      els.image.hidden = true;
+      showPlaceholder("作业图显示失败", "快照内容可能不完整，请等待下一次同步后重试。", false);
+    };
+    els.image.src = nextUrl;
+  }
+
+  function renderBoard(data) {
+    var schemaOk = data && typeof data === "object" && data.schema === "homeworkattention-board/1";
+    if (!schemaOk || typeof data.svg !== "string" || data.svg.indexOf("<svg") !== 0) {
+      throw new Error("云端快照格式无法识别");
+    }
+    var title = typeof data.title === "string" && data.title.trim() ? data.title.trim() : "作业";
+    var updated = typeof data.updatedAt === "number" ? data.updatedAt : Date.parse(data.updatedAt);
+    lastUpdatedAt = isNaN(updated) ? Date.now() : updated;
+    document.title = title + " · 作业板";
+    els.title.textContent = title;
+    refreshMeta();
+    var signature = title + "\n" + data.svg;
+    if (signature !== lastSignature) {
+      lastSignature = signature;
+      setBoardImage(data.svg);
+    }
+    hasBoard = true;
+  }
+
+  function parseResponse(response) {
+    return response.json().catch(function () { return {}; }).then(function (data) {
+      return { ok: response.ok, status: response.status, data: data };
+    });
+  }
+
+  function requestToken(credentials) {
+    var myRun = runId;
+    return fetch(KV_BASE + "/apps/auth/token", {
+      method: "POST",
+      cache: "no-store",
+      headers: { "Content-Type": "application/json;charset=utf-8" },
+      body: JSON.stringify({ namespace: credentials.namespace, appId: credentials.appId })
+    }).then(parseResponse).then(function (result) {
+      if (myRun !== runId) return stale;
+      if (!result.ok || !result.data || typeof result.data.token !== "string" || !result.data.token) {
+        var message = result.data && typeof result.data.message === "string"
+          ? result.data.message.trim().slice(0, 120)
+          : "HTTP " + result.status;
+        throw new Error("获取访问令牌失败：" + message);
+      }
+      token = result.data.token;
+      return token;
+    });
+  }
+
+  function requestSnapshot(retried) {
+    var myRun = runId;
+    var credentials = {
+      namespace: config.namespace,
+      appId: config.appId,
+      key: config.key
+    };
+    var ready = token ? Promise.resolve(token) : requestToken(credentials);
+    return ready.then(function (currentToken) {
+      if (myRun !== runId) return stale;
+      return fetch(KV_BASE + "/kv/" + encodeURIComponent(credentials.key) + "?t=" + Date.now(), {
+        method: "GET",
+        cache: "no-store",
+        headers: { Authorization: "Bearer " + currentToken }
+      }).then(parseResponse).then(function (result) {
+        if (myRun !== runId) return stale;
+        if ((result.status === 401 || result.status === 403) && !retried) {
+          token = null;
+          return requestSnapshot(true);
+        }
+        if (result.status === 404) return null;
+        if (!result.ok) {
+          var message = result.data && typeof result.data.message === "string"
+            ? result.data.message.trim().slice(0, 120)
+            : "HTTP " + result.status;
+          throw new Error("读取云端快照失败：" + message);
+        }
+        return result.data;
+      });
+    });
+  }
+
+  function tick() {
+    if (inflight) {
+      again = true;
+      return;
+    }
+    var version = runId;
+    inflight = true;
+    requestSnapshot(false).then(function (data) {
+      if (version !== runId || data === stale) return;
+      if (data === null) {
+        lastUpdatedAt = null;
+        if (hasBoard) {
+          setStatus("等待同步", "waiting");
+          showNotice("云端快照已更新或暂时移除，正在等待电脑端重新同步。", false);
+        } else {
+          setStatus("等待同步", "waiting");
+          els.title.textContent = "云端快照";
+          els.meta.textContent = "尚未收到电脑端同步的作业内容";
+          showPlaceholder("还没有可显示的作业", "请确认电脑上的 HomeworkAttention 已开启“云端快照查看”并保持联网。", false);
+          showNotice("", false);
+        }
+        return;
+      }
+      renderBoard(data);
+      setStatus("已连接 · 自动刷新", "ok");
+      showNotice("", false);
+    }).catch(function (error) {
+      if (version !== runId) return;
+      setStatus("刷新失败", "error");
+      var message = error && error.message ? error.message : "网络请求失败";
+      if (hasBoard) {
+        showNotice("刷新失败，正在显示上次同步的内容。" + message, true);
+      } else {
+        lastSignature = "";
+        showPlaceholder("暂时无法加载作业", message, false);
+        showNotice("", false);
+      }
+    }).finally(function () {
+      if (version !== runId) return;
+      inflight = false;
+      if (again) {
+        again = false;
+        tick();
+      }
+    });
+  }
+
+  function resetForNewConfig() {
+    runId += 1;
+    inflight = false;
+    again = false;
+    if (boardUrl) {
+      URL.revokeObjectURL(boardUrl);
+      boardUrl = "";
+    }
+    token = null;
+    lastSignature = "";
+    lastUpdatedAt = null;
+    hasBoard = false;
+    els.image.hidden = true;
+    els.image.removeAttribute("src");
+    els.zoomHint.hidden = true;
+    els.frame.classList.remove("is-zoomed");
+    els.title.textContent = "云端快照";
+    document.title = "作业板 · 云端快照";
+  }
+
+  els.image.addEventListener("click", function () {
+    if (!hasBoard) return;
+    els.frame.classList.toggle("is-zoomed");
+  });
+  els.retry.addEventListener("click", function () {
+    tick();
+  });
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState === "visible") tick();
+  });
+  window.addEventListener("online", function () {
+    tick();
+  });
+  window.addEventListener("hashchange", function () {
+    var next = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+    config.namespace = (next.get("ns") || "").trim();
+    config.appId = (next.get("app") || "").trim();
+    config.key = (next.get("key") || "").trim();
+    resetForNewConfig();
+    start();
+  });
+
+  function start() {
+    window.clearInterval(pollTimer);
+    window.clearInterval(statusTimer);
+    if (!config.namespace || !config.appId || !config.key) {
+      setStatus("链接不完整", "error");
+      els.meta.textContent = "链接缺少快照参数";
+      showPlaceholder("查看链接不完整", "请从 HomeworkAttention 的“实验性 → 云端快照查看”中重新复制完整地址。", false);
+      els.retry.disabled = true;
+      return;
+    }
+    els.retry.disabled = false;
+    setStatus("正在连接", "");
+    showPlaceholder("正在连接 Classworks KV", "首次加载可能需要几秒钟，请稍候。", true);
+    tick();
+    pollTimer = window.setInterval(tick, POLL_INTERVAL);
+    statusTimer = window.setInterval(refreshMeta, 1000);
+  }
+
+  start();
+  if (els.meta.textContent === "正在读取快照配置…") {
+    els.meta.textContent = "数据来源：Classworks KV";
+  }
+})();
+</script>
+</body>
+</html>

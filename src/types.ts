@@ -26,6 +26,7 @@ export type Settings = {
       disableWindowCorners: boolean;
       quickExportPath: string;
       webShare: boolean;
+      cloudShare: boolean;
       autoCheckUpdates: boolean;
       includePrerelease: boolean;
       onboardingCompleted: boolean;
@@ -44,6 +45,12 @@ export type WebShareStatus = {
   phase: string;
   publicUrl: string;
   localUrl: string;
+  message: string;
+};
+export type CloudShareStatus = {
+  enabled: boolean;
+  phase: string;
+  publicUrl: string;
   message: string;
 };
 export type DataFile = "Settings.json" | "Homework.json";

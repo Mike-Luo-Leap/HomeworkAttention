@@ -1,3 +1,4 @@
+mod cloud_share;
 mod web_share;
 
 use std::{fs, io::Write, path::PathBuf};
@@ -591,6 +592,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             app.manage(web_share::new_state());
+            app.manage(cloud_share::new_state());
             let open = MenuItem::with_id(app, "open", "显示作业板", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "退出应用", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open, &quit])?;
@@ -638,14 +640,20 @@ pub fn run() {
             web_share::start_web_share,
             web_share::update_web_share_snapshot,
             web_share::stop_web_share,
-            web_share::get_web_share_status
+            web_share::get_web_share_status,
+            cloud_share::start_cloud_share,
+            cloud_share::update_cloud_share_snapshot,
+            cloud_share::stop_cloud_share,
+            cloud_share::get_cloud_share_status
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
             if let tauri::RunEvent::Exit = event {
-                let state = app_handle.state::<web_share::SharedWebShareState>();
-                web_share::shutdown(state.inner());
+                let web_state = app_handle.state::<web_share::SharedWebShareState>();
+                web_share::shutdown(web_state.inner());
+                let cloud_state = app_handle.state::<cloud_share::SharedCloudShareState>();
+                cloud_share::shutdown(app_handle, cloud_state.inner());
             }
         });
 }
